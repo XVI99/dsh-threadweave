@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "会话织图",
+    "description": "把 DSH 会话展开成地图，沿历史回答开分支，或关联两张卡片继续聊。基于 liangmianya/dsh-synapse 0.5.13 的独立二次开发版本。",
+    "detail": "docs/zh-CN/README.md"
+  }
+}

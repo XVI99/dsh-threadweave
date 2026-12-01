@@ -1,0 +1,64 @@
+{
+  "name": "dsh-threadweave",
+  "version": "0.1.0-beta.1",
+  "private": true,
+  "synapseBuild": "threadweave-0.1.0-beta.1",
+  "description": "ThreadWeave: an independent Synapse fork for branching and combining DSH conversations.",
+  "repository": { "type": "git", "url": "git+https://github.com/XVI99/dsh-threadweave.git" },
+  "homepage": "https://github.com/XVI99/dsh-threadweave",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./threadweave-mark.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "session-bodies.js",
+    "session-actions.js",
+    "fork-preparation.js",
+    "merge-context.js",
+    "client.js",
+    "app.js",
+    "browser-cache.js",
+    "threadweave-mark.svg",
+    "locale/*.json",
+    "styles.css",
+    "docs",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node --check index.js && node --check session-bodies.js && node --check session-actions.js && node --check fork-preparation.js && node --check merge-context.js && node --check client.js && node --check browser-cache.js && node --check app.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.2-rc.5"
+  },
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-api-gateway",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ],
+      "immediately": false
+    }
+  }
+}

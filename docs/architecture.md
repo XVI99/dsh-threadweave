@@ -1,0 +1,23 @@
+# ThreadWeave architecture
+
+ThreadWeave `0.1.0` beta is a DSH Web plugin. The `dsh-threadweave` bundle adds the `threadweave` entry through its [Cordis patch](../cordis.patch.yml). The Host and browser client reuse the existing DSH server and runtime. Install only ThreadWeave or upstream Synapse in a profile: their UI and routes overlap.
+
+## Sessions and the canvas
+
+DSH session logs are the source of truth for conversation history. DSH creates, branches, and archives sessions and runs models and tools. ThreadWeave projects committed conversation turns into cards; tool calls and results are shown with their associated assistant replies. Card positions and fold state are visual metadata, not conversation lineage.
+
+The map maintains its own workspace metadata and short previews. The reader fetches conversation bodies on demand, starting at the latest messages and loading older history as needed. Its reads are bounded; use native DSH if a preview or reader entry cannot display the source content. Keep one DSH instance per shared map data file; the file is not a multi-writer database.
+
+Map data and browser preferences are separate from session logs. Removing the plugin or its map data does not delete DSH conversations. Some visual choices, including hidden branches and links between cards, are stored in the current browser.
+
+## Web access
+
+ThreadWeave retains the inherited `/synapse/` paths. Under `/synapse/api`, only `GET /synapse/api/info` (version metadata) is public. Other API requests require an owner connection admitted by DSH. DSH manages the trusted-host settings.
+
+## Model context
+
+Browsing, moving, and folding cards do not add model context. New sessions, follow-ups, and branches use DSH session actions. A model explicitly selected in a draft applies to its target session only.
+
+Linking two answered cards is an explicit context action: when the new prompt is sent, the text of both source conversations up to their selected answers is included as reference context for the model in a new session. Image and file payloads, tool calls, and tool results are not copied. This does not replay or edit either source session. Unlinking changes only the current browser’s canvas; it does not remove material already sent to the new session.
+
+See the [user guide](en/README.md) for controls and [Development](development.md) for contributor checks.

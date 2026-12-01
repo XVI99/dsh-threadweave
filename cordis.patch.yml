@@ -1,0 +1,8 @@
+# ThreadWeave reuses the DSH Web server; it does not start another server.
+- insert:
+    - id: threadweave
+      name: dsh-threadweave
+      config:
+        dataFile: !!js dshHomePath('threadweave/workspaces.json')
+        autoProjection: true
+        projectionWorkspaceTitle: DSH 任务

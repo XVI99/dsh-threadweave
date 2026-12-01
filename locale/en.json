@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ThreadWeave",
+    "description": "Map DSH conversations, fork from an answer, or start a new chat with history from two cards. An independently maintained fork of liangmianya/dsh-synapse 0.5.13.",
+    "detail": "docs/en/README.md"
+  }
+}
