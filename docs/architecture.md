@@ -6,7 +6,7 @@ ThreadWeave `0.1.0` beta is a DSH Web plugin. The `dsh-threadweave` bundle adds 
 
 DSH session logs are the source of truth for conversation history. DSH creates, branches, and archives sessions and runs models and tools. ThreadWeave projects committed conversation turns into cards; tool calls and results are shown with their associated assistant replies. Card positions and fold state are visual metadata, not conversation lineage.
 
-The map maintains its own workspace metadata and short previews. The reader fetches conversation bodies on demand, starting at the latest messages and loading older history as needed. Its reads are bounded; use native DSH if a preview or reader entry cannot display the source content. Keep one DSH instance per shared map data file; the file is not a multi-writer database.
+The map maintains its own workspace metadata and short previews. The reader fetches a bounded window at the selected card’s exact question sequence, or starts at the latest messages if no card was selected. Snapshot-bound cursors load older and newer history on demand. Its reads are bounded; use native DSH if a preview or reader entry cannot display the source content. Keep one DSH instance per shared map data file; the file is not a multi-writer database.
 
 Map data and browser preferences are separate from session logs. Removing the plugin or its map data does not delete DSH conversations. Some visual choices, including hidden branches and links between cards, are stored in the current browser.
 

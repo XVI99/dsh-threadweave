@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  registerSessionTranscript, TRANSCRIPT_LIMITS, TRANSCRIPT_PATH, transcriptContent, transcriptPage, transcriptPageBackward,
+  registerSessionTranscript, TRANSCRIPT_LIMITS, TRANSCRIPT_PATH, transcriptContent, transcriptPage, transcriptPageAnchored,
+  transcriptPageBackward,
 } from '../session-bodies.js'
 
 const text = text => ({ type: 'text', text })
@@ -9,9 +10,9 @@ const human = (value, kind = 'user', surfaceOp = 'append') => ({ type: 'user/mes
 const assistant = (value, surfaceOp = 'append') => ({ type: 'assistant/message', surfaceOp, data: { message: { content: typeof value === 'string' ? [text(value)] : value } } })
 const observation = (events, seed = 0) => ({ header: { id: 'fork' }, cursor: events.length - 1, inheritedEventCount: seed,
   events: events.map((event, seq) => ({ ...event, seq, time: seq * 1000 })) })
-const allPages = (obs, through = obs.cursor) => {
+const allPages = (obs, through = obs.cursor, cursor) => {
   const rows = []
-  let cursor, response
+  let response
   do {
     response = transcriptPage(obs, cursor, through)
     assert.ok(Buffer.byteLength(JSON.stringify(response)) <= TRANSCRIPT_LIMITS.pageBytes)
@@ -193,6 +194,102 @@ test('backward scan limits work across hidden events and across blocks even when
   assert.deepEqual(allBackwardPages(dense).map(row => row.text), ['old', 'latest'])
 })
 
+test('seeks to an exact historical question and keeps its turn with nearby inherited context', () => {
+  const anchor = TRANSCRIPT_LIMITS.work * 3
+  const obs = observation([
+    ...Array(anchor).fill(human('earlier question')),
+    human('selected question'), assistant([text('selected answer'), { type: 'reasoning', text: 'private' }]),
+    human('next question'), ...Array(anchor).fill(assistant('later history')),
+  ], anchor + 1)
+  const readSeqs = new Set()
+  let snapshots = 0
+  const events = new Proxy(obs.events, { get(target, key) {
+    if (typeof key === 'string' && /^\d+$/.test(key)) readSeqs.add(Number(key))
+    return Reflect.get(target, key)
+  } })
+  const page = transcriptPageAnchored({ ...obs, get events() { snapshots += 1; return events } }, anchor)
+  assert.equal(snapshots, 1)
+  assert.equal(page.through, obs.cursor)
+  assert.equal(page.parts.length, TRANSCRIPT_LIMITS.parts)
+  const firstSeq = anchor - TRANSCRIPT_LIMITS.parts + 2
+  assert.equal(page.prev, `${firstSeq}:0:0`)
+  assert.equal(page.next, `${anchor + 2}:0:0`)
+  assert.deepEqual([...readSeqs].sort((a, b) => a - b), Array.from({ length: TRANSCRIPT_LIMITS.parts + 1 }, (_, i) => firstSeq + i))
+  assert.deepEqual(page.parts.map(row => row.seq), Array.from({ length: TRANSCRIPT_LIMITS.parts }, (_, i) => firstSeq + i))
+  assert.deepEqual(page.parts.slice(-2).map(row => [row.text, row.inherited]), [['selected question', true], ['selected answer', false]])
+  const earlier = transcriptPageBackward(obs, parseCursor(page.prev), page.through)
+  assert.equal(earlier.parts.at(-1).seq, firstSeq - 1)
+  const newer = transcriptPage(obs, parseCursor(page.next), page.through)
+  assert.equal(newer.parts[0].text, 'next question')
+
+  const clipped = transcriptPageAnchored(obs, anchor, anchor + 1)
+  assert.deepEqual(clipped, { ...page, through: anchor + 1, next: null })
+})
+
+test('rejects absent, stale, hidden, and non-user anchor positions without selecting a neighboring question', () => {
+  const obs = observation([
+    human('first'), assistant('answer'), human('injection', 'agent-instructions'), human('replacement', 'user', { op: 'replace' }),
+    human([text(''), { type: 'reasoning', text: 'not visible' }]), human([{ type: 'file', attachment: { path: 'private' } }]),
+  ])
+  for (const invalid of [-1, 1, 2, 3, 4, 6, 0.5, Infinity, undefined]) assert.equal(transcriptPageAnchored(obs, invalid), null)
+  assert.equal(transcriptPageAnchored(obs, 5, 4), null)
+  assert.equal(transcriptPageAnchored(obs, 0, 6), null)
+  assert.deepEqual(transcriptPageAnchored(obs, 0, 0), { parts: allPages(obs, 0), through: 0, prev: null, next: null })
+  assert.deepEqual(transcriptPageAnchored(obs, 5).parts.at(-1), { seq: 5, kind: 'user', at: 5000, inherited: false, attachment: 'file' })
+})
+
+test('both anchor directions share a bounded work budget even across invisible log events', () => {
+  const hidden = { type: 'provider/metadata' }
+  const anchor = TRANSCRIPT_LIMITS.work * 2
+  const gap = Math.floor(TRANSCRIPT_LIMITS.work / 2)
+  const obs = observation([human('old'), ...Array(anchor - 1).fill(hidden), human('selected'),
+    ...Array(gap).fill(hidden), assistant('selected answer'), human('new')])
+  let reads = 0
+  obs.events = new Proxy(obs.events, { get(target, key) { reads += 1; return Reflect.get(target, key) } })
+  const page = transcriptPageAnchored(obs, anchor)
+  assert.equal(reads, TRANSCRIPT_LIMITS.work)
+  assert.deepEqual(page.parts.map(row => row.text), ['selected', 'selected answer'])
+  assert.equal(page.next, `${anchor + gap + 2}:0:0`)
+  const firstOlder = anchor - (TRANSCRIPT_LIMITS.work - gap - 3)
+  assert.equal(page.prev, `${firstOlder}:0:0`)
+  assert.deepEqual(allBackwardPages(obs, page.through, parseCursor(page.prev)).map(row => row.text), ['old'])
+})
+
+test('an anchor page shares the byte cap and resumes an older split block without gaps', () => {
+  const long = '\t\u0001🪐中文\\"\r\n'.repeat(30000) + 'last line  '
+  const obs = observation([human('old'), assistant([text('before'), { type: 'image' }, text(long)]), human('selected'), assistant('answer'), human('new')], 2)
+  const page = transcriptPageAnchored(obs, 2)
+  assert.ok(Buffer.byteLength(JSON.stringify(page)) <= TRANSCRIPT_LIMITS.pageBytes)
+  assert.ok(page.parts.length < TRANSCRIPT_LIMITS.parts)
+  assert.deepEqual(page.parts.slice(-2).map(row => row.text), ['selected', 'answer'])
+  const prev = parseCursor(page.prev)
+  assert.deepEqual(prev.slice(0, 2), [1, 2])
+  assert.ok(prev[2] > 0)
+  assert.equal(page.parts.filter(row => row.verbatim).map(row => row.text).join(''), long.slice(prev[2]))
+  const rows = [...allBackwardPages(obs, page.through, prev), ...page.parts, ...allPages(obs, page.through, parseCursor(page.next))]
+  assert.deepEqual(rows.filter(row => !row.verbatim).map(row => row.text ?? row.attachment), ['old', 'before', 'image', 'selected', 'answer', 'new'])
+  const chunks = rows.filter(row => row.verbatim)
+  assert.equal(chunks.map(row => row.text).join(''), long)
+  assert.ok(chunks.every(row => row.inherited))
+})
+
+test('a huge question or answer keeps the exact selected question and resumes its split text forward', () => {
+  const long = '\u0000🪐中文\\"\n'.repeat(30000) + 'last line  '
+  for (const longQuestion of [true, false]) {
+    const obs = observation([human('old'), human(longQuestion ? long : 'selected'), assistant(longQuestion ? 'answer' : long), human('new')])
+    const page = transcriptPageAnchored(obs, 1)
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= TRANSCRIPT_LIMITS.pageBytes)
+    assert.equal(page.parts.find(row => row.seq === 1).kind, 'user')
+    const next = parseCursor(page.next)
+    const longSeq = longQuestion ? 1 : 2
+    assert.deepEqual(next.slice(0, 2), [longSeq, 0])
+    assert.ok(next[2] > 0)
+    assert.equal(page.parts.filter(row => row.seq === longSeq).map(row => row.text).join(''), long.slice(0, next[2]))
+    const earlier = page.prev === null ? [] : allBackwardPages(obs, page.through, parseCursor(page.prev))
+    assert.deepEqual([...earlier, ...page.parts, ...allPages(obs, page.through, next)], allPages(obs))
+  }
+})
+
 test('registers only the owner Connection GET seam and disposes each read without resuming the Session', async () => {
   let route, dispose, observations = 0, releases = 0, unregistered = false
   const obs = observation([human('parent question'), assistant('child answer')], 1)
@@ -215,7 +312,10 @@ test('registers only the owner Connection GET seam and disposes each read withou
   const read = query => route.fetch(new Request(`http://localhost${TRANSCRIPT_PATH}?${query}`))
   for (const query of ['sessionId=../parent', 'sessionId=fork&cursor=Infinity:0:0', 'sessionId=fork&direction=sideways',
     ...['cursor=1:2', 'cursor=-1:0:0', 'cursor=1:2:9007199254740992', 'through=-2', 'through=9007199254740992']
-      .map(query => `sessionId=fork&direction=backward&${query}`)]) assert.equal((await read(query)).status, 400)
+      .map(query => `sessionId=fork&direction=backward&${query}`),
+    ...['anchor=', 'anchor=-1', 'anchor=0.5', 'anchor=9007199254740992', 'anchor=0&anchor=1',
+      'anchor=0&direction=forward', 'anchor=0&direction=backward', 'anchor=0&cursor=0:0:0']
+      .map(query => `sessionId=fork&${query}`)]) assert.equal((await read(query)).status, 400)
   assert.equal(observations, 0)
   const response = await read('sessionId=fork')
   assert.equal(response.status, 200)
@@ -233,11 +333,22 @@ test('registers only the owner Connection GET seam and disposes each read withou
   assert.equal((await read('sessionId=fork&direction=backward&through=0&cursor=1:0:5')).status, 409)
   assert.equal((await read('sessionId=fork&direction=backward&cursor=1:0:100')).status, 409)
   assert.equal((await read('sessionId=fork&through=200')).status, 409)
-  assert.equal(observations, 7)
+  const anchored = await read('sessionId=fork&anchor=0')
+  assert.equal(anchored.status, 200)
+  assert.equal(anchored.headers.get('cache-control'), 'private, no-store')
+  assert.deepEqual(await anchored.json(), { parts: forward.parts, through: 1, prev: null, next: null })
+  const anchorCut = await read('sessionId=fork&anchor=0&through=0')
+  assert.equal(anchorCut.status, 200)
+  assert.deepEqual(await anchorCut.json(), { parts: forward.parts.slice(0, 1), through: 0, prev: null, next: null })
+  for (const query of ['anchor=1', 'anchor=2', 'anchor=0&through=-1', 'anchor=0&through=2']) {
+    assert.equal((await read(`sessionId=fork&${query}`)).status, 409)
+  }
+  assert.equal(observations, 13)
   assert.equal(releases, observations)
   await dispose()
   assert.equal(unregistered, true)
   assert.equal((await read('sessionId=fork')).status, 408)
   assert.equal((await read('sessionId=fork&direction=backward')).status, 408)
-  assert.equal(observations, 7)
+  assert.equal((await read('sessionId=fork&anchor=0')).status, 408)
+  assert.equal(observations, 13)
 })

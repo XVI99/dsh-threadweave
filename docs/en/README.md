@@ -1,4 +1,4 @@
-# ThreadWeave 0.1.0 beta user guide
+# ThreadWeave 0.1.0-beta.2 user guide
 
 ThreadWeave adds a session map to DeepSeek Harness (DSH). Use the canvas to retrace follow-ups, explore branches, or pick up a conversation in native DSH chat.
 
@@ -26,7 +26,7 @@ Restart the desktop app after installing into `desktop`. For command-line `dsh w
 
 1. Open a conversation in DSH or send a message in the current workspace. Click **会话地图** (Session Map) at the top; choose **对话** (Chat) to return to native chat.
 2. Move cards, pan and zoom, or choose **聚焦会话** (Focus Session) to see just one session and its branches. Use a card’s `−` / `+` buttons to fold and unfold its descendants. Changing the focus keeps the current view position and zoom.
-3. Click a card to open the reader. It starts at the latest messages and automatically loads older messages as you scroll up. Use **跳到开头** (Jump to Start) or **跳到最新** (Jump to Latest) to skip to either end. Open the native DSH conversation to view images and files.
+3. Click a card to open the reader at that turn’s question, with its question and answer highlighted. Scroll up or down to load surrounding messages, or use **跳到开头** (Jump to Start) or **跳到最新** (Jump to Latest). Opening a conversation without choosing a card starts at the latest messages. Open native DSH chat to view images and files.
 4. Use **继续追问** (Continue) in the reader to draft a follow-up while you read. Closing the reader moves the unsent draft back to the canvas. Use **创建分支** (Create Branch) to start from the selected saved answer. An explicit model choice changes only the target session, not DSH’s global default.
 
 Select text in an answer and choose **追问** (Follow Up) to bring it into the draft. In a wide window, drag the reader’s left edge to resize it. Press `?` on the focused canvas for shortcuts. Sidebar settings cover wheel and send behavior, reading size, themes, and quick follow-up phrases. **隐藏分支** (Hide Branch) affects the map in this browser only; DSH still owns archiving.

@@ -20,6 +20,10 @@ class Element {
       remove: key => { this.className = this.className.split(' ').filter(item => item !== key).join(' ') },
     }
   }
+  getBoundingClientRect() {
+    const viewport = this.parent?.getBoundingClientRect()
+    return { top: viewport.top + this.parent.children.indexOf(this) * 480 }
+  }
   get firstElementChild() { return this.children.find(child => child instanceof Element) ?? null }
   get lastElementChild() { return this.children.findLast(child => child instanceof Element) ?? null }
   get childNodes() { return this.children }
@@ -52,7 +56,7 @@ function panel(thread) {
   // The toolbar's wrapped status can change the scrollport's screen position.
   const top = () => status.nodes.span.textContent ? 70 : 38
   scroll.getBoundingClientRect = () => ({ top: top() })
-  flow.getBoundingClientRect = () => ({ height: flow.children.length * 480, bottom: top() + flow.children.length * 480 - scroll.scrollTop })
+  flow.getBoundingClientRect = () => ({ top: top() - scroll.scrollTop, height: flow.children.length * 480, bottom: top() + flow.children.length * 480 - scroll.scrollTop })
   element.getBoundingClientRect = () => ({ bottom: flow.getBoundingClientRect().bottom })
   element.scroll = scroll
   scroll.previousElementSibling = toolbar
@@ -139,6 +143,91 @@ test('opens at the most recent messages and prepends older text without shifting
   h.dom.latest.on.click()
   assert.equal(h.dom.scroll.scrollTop, 1520)
   assert.equal(h.requests.length, 2)
+  h.ctx.releaseTranscriptReader()
+})
+
+test('opens directly at the selected question, highlights the answer, and pages both ways', async () => {
+  const h = harness()
+  h.dom.element.dataset.transcriptSelection = '1:thread:turn:5'
+  h.ctx.syncTranscriptReader()
+  await h.tick()
+  const query = h.requests[0].url.searchParams
+  assert.equal(query.get('anchor'), '5')
+  assert.equal(query.has('direction'), false)
+  assert.equal(query.has('cursor'), false)
+  await h.deliver(0, { through: 90_000, prev: '4:0:0', next: '8:0:0', parts: [
+    part(4, 'assistant', 'previous'), part(5, 'user', 'selected question'), part(6, 'assistant', 'selected answer'),
+  ] })
+  assert.equal(h.dom.scroll.scrollTop, 472)
+  assert.deepEqual(h.dom.flow.children.filter(row => row.classList.contains('transcript-selected')).map(row => row.dataset.messageSeq), ['5', '6'])
+  h.dom.scroll.on.scroll() // The programmatic scroll event is not a request to follow latest.
+  await h.tick()
+  assert.equal(h.requests.length, 1)
+  h.dom.scroll.scrollTop = 600
+  h.dom.scroll.on.scroll()
+  await h.tick()
+  assert.equal(h.requests[1].url.searchParams.get('cursor'), '8:0:0')
+  assert.equal(h.requests[1].url.searchParams.get('through'), '90000')
+  await h.deliver(1, { through: 90_000, next: '10:0:0', parts: [part(8, 'user', 'later')] })
+  assert.equal(h.dom.scroll.scrollTop, 600)
+  h.dom.scroll.scrollTop = 30
+  h.dom.scroll.on.scroll()
+  await h.tick()
+  assert.equal(h.requests[2].url.searchParams.get('direction'), 'backward')
+  assert.equal(h.requests[2].url.searchParams.get('cursor'), '4:0:0')
+  assert.equal(h.requests[2].url.searchParams.get('through'), '90000')
+  await h.deliver(2, { through: 90_000, prev: null, parts: [part(1, 'user', 'earlier')] })
+  assert.equal(h.dom.scroll.scrollTop, 510)
+  h.ctx.syncTranscriptReader()
+  await h.tick()
+  assert.equal(h.dom.scroll.scrollTop, 510)
+  assert.equal(h.requests.length, 3)
+  h.ctx.releaseTranscriptReader()
+})
+
+test('the last card click wins on a reused reader and reselecting after a jump seeks again', async () => {
+  const h = harness()
+  const pick = (revision, question, answer) => {
+    Object.assign(h.dom.element.dataset, { transcriptSelection: `${revision}:thread:turn:${question}`, transcriptQuestion: question, transcriptAnswer: answer })
+    h.ctx.syncTranscriptReader()
+  }
+  pick(1, '5', '6')
+  await h.tick()
+  pick(2, '20', '21')
+  await h.tick()
+  assert.equal(h.requests[0].options.signal.aborted, true)
+  assert.equal(h.requests[1].url.searchParams.get('anchor'), '20')
+  await h.deliver(0, { through: 99, prev: null, next: '7:0:0', parts: [part(5, 'user', 'stale')] })
+  assert.equal(h.dom.flow.children.length, 0)
+  await h.deliver(1, { through: 99, prev: '19:0:0', next: '22:0:0', parts: [part(19, 'assistant', 'previous'), part(20, 'user', 'current'), part(21, 'assistant', 'reply')] })
+  h.dom.latest.on.click()
+  await h.tick()
+  assert.equal(h.requests[2].url.searchParams.get('direction'), 'backward')
+  assert.equal(h.requests[2].url.searchParams.has('anchor'), false)
+  h.ctx.syncTranscriptReader()
+  await h.deliver(2, { through: 99, prev: null, parts: [part(98, 'assistant', 'latest')] })
+  assert.equal(h.dom.flow.children[0].dataset.messageSeq, '98')
+  pick(3, '20', '21')
+  await h.tick()
+  assert.equal(h.requests[3].url.searchParams.get('anchor'), '20')
+  h.ctx.releaseTranscriptReader()
+  await h.deliver(3, null, 401)
+})
+
+test('transient errors retry the same question; a missing anchor reports the latest fallback', async () => {
+  const h = harness()
+  h.dom.element.dataset.transcriptSelection = '1:thread:turn:5'
+  h.ctx.syncTranscriptReader()
+  await h.tick()
+  await h.deliver(0, { error: '请重试' }, 429)
+  h.dom.status.nodes.button.on.click()
+  assert.equal(h.requests[1].url.href, h.requests[0].url.href)
+  await h.deliver(1, { error: '找不到原提问' }, 409)
+  await h.tick()
+  assert.equal(h.requests[2].url.searchParams.has('anchor'), false)
+  await h.deliver(2, { through: 99, prev: null, parts: [part(98, 'assistant', 'latest')] })
+  assert.match(h.dom.status.nodes.span.textContent, /未找到所选问答/)
+  assert.equal(h.dom.flow.children[0].dataset.messageSeq, '98')
   h.ctx.releaseTranscriptReader()
 })
 

@@ -282,20 +282,38 @@ const transcriptRow = (observation, seq, event, visible, part) => ({
   inherited: seq < observation.inheritedEventCount, ...part,
 })
 
+// Reserve space for the JSON envelope, including both directional cursors.
+const transcriptBudget = () => ({ bytes: 1024, parts: TRANSCRIPT_LIMITS.parts, work: TRANSCRIPT_LIMITS.work })
+
+function addTranscriptPart(parts, row, budget) {
+  const bytes = jsonBytes(row) + 1
+  if (budget.bytes + bytes > TRANSCRIPT_LIMITS.pageBytes) return false
+  budget.bytes += bytes
+  budget.parts -= 1
+  parts.push(row)
+  return true
+}
+
 /** Bound network bytes, row count and work per page. Keep no transcript cache;
  * DSH's observation already owns its immutable live/prepared event snapshot. */
 export function transcriptPage(observation, cursor = [0, 0, 0], through = observation.cursor) {
+  if (through > observation.cursor || cursor[0] > through + 1) return null
+  // A fork's own observation already contains its exact inherited prefix.
+  const events = cursor[0] <= through ? observation.events : []
+  return transcriptForward(observation, events, cursor, through, transcriptBudget())
+}
+
+function transcriptForward(observation, events, cursor, through, budget, anchor) {
   let [seq, blockIndex, offset] = cursor
-  if (through > observation.cursor || seq > through + 1) return null
   const parts = []
-  let bytes = 1024 // JSON punctuation and bounded cursor envelope
-  let work = 0
-  // Request only the selected Session. A fork's seed is already its exact
-  // inherited prefix, even when a source parent no longer exists.
-  const events = seq <= through ? observation.events : []
-  while (seq <= through && work++ < TRANSCRIPT_LIMITS.work && parts.length < TRANSCRIPT_LIMITS.parts) {
+  while (seq <= through && budget.work > 0 && budget.parts > 0) {
+    budget.work -= 1
     const event = events[seq]
     const visible = transcriptContent(event)
+    if (anchor !== undefined) {
+      if (seq === anchor && visible?.kind !== 'user') break
+      if (seq !== anchor && (parts.length === 0 || visible?.kind === 'user')) break
+    }
     const failure = transcriptFailure(event)
     const blocks = visible?.blocks
     if (blocks === undefined && failure === null || blocks !== undefined && blockIndex >= blocks.length) {
@@ -316,13 +334,7 @@ export function transcriptPage(observation, cursor = [0, 0, 0], through = observ
     } else if (block?.type === 'image' || block?.type === 'file') {
       part = { attachment: block.type }
     }
-    if (part !== undefined) {
-      const row = transcriptRow(observation, seq, event, visible, part)
-      const rowBytes = jsonBytes(row) + 1
-      if (bytes + rowBytes > TRANSCRIPT_LIMITS.pageBytes) break
-      bytes += rowBytes
-      parts.push(row)
-    }
+    if (part !== undefined && !addTranscriptPart(parts, transcriptRow(observation, seq, event, visible, part), budget)) break
     if (nextOffset !== 0) offset = nextOffset
     else if (blocks !== undefined && blockIndex + 1 < blocks.length) { blockIndex += 1; offset = 0 }
     else { seq += 1; blockIndex = 0; offset = 0 }
@@ -333,16 +345,21 @@ export function transcriptPage(observation, cursor = [0, 0, 0], through = observ
 /** The boundary excludes everything at or after it. An offset of zero means
  * before the indexed block; a positive offset allows reading that text's prefix. */
 export function transcriptPageBackward(observation, cursor, through = observation.cursor) {
-  let [seq, blockIndex, offset] = cursor ?? [through + 1, 0, 0]
+  cursor ??= [through + 1, 0, 0]
+  const [seq, blockIndex, offset] = cursor
   if (through > observation.cursor || seq > through + 1 ||
     (seq === through + 1 && (blockIndex !== 0 || offset !== 0))) return null
-  const parts = []
-  let bytes = 1024 // same envelope reserve as the forward page
-  let work = 0
   const events = seq === 0 && blockIndex === 0 && offset === 0 ? [] : observation.events
-  while (work++ < TRANSCRIPT_LIMITS.work && parts.length < TRANSCRIPT_LIMITS.parts) {
+  return transcriptBackward(observation, events, cursor, through, transcriptBudget())
+}
+
+function transcriptBackward(observation, events, cursor, through, budget) {
+  let [seq, blockIndex, offset] = cursor
+  const parts = []
+  while (budget.work > 0 && budget.parts > 0) {
     const beforeEvent = blockIndex === 0 && offset === 0
     if (beforeEvent && seq === 0) break
+    budget.work -= 1
     const readSeq = beforeEvent ? seq - 1 : seq
     const event = events[readSeq]
     const visible = transcriptContent(event)
@@ -368,19 +385,27 @@ export function transcriptPageBackward(observation, cursor, through = observatio
     else if (failure !== null) part = { text: failure }
     else if (block?.type === 'image' || block?.type === 'file') part = { attachment: block.type }
 
-    if (part !== undefined) {
-      const row = transcriptRow(observation, readSeq, event, visible, part)
-      const rowBytes = jsonBytes(row) + 1
-      if (bytes + rowBytes > TRANSCRIPT_LIMITS.pageBytes) break
-      bytes += rowBytes
-      parts.push(row)
-    }
+    if (part !== undefined && !addTranscriptPart(parts, transcriptRow(observation, readSeq, event, visible, part), budget)) break
     seq = readSeq
     blockIndex = Math.max(0, readBlock)
     offset = start
   }
   const prev = seq === 0 && blockIndex === 0 && offset === 0 ? null : cursorToken(seq, blockIndex, offset)
   return { parts: parts.reverse(), through, prev }
+}
+
+/** Seek directly to the selected user event. Give its turn first claim on one
+ * page's shared budget; any remaining capacity can show earlier context. Both
+ * boundaries are ordinary directional cursors over the same pinned cut. */
+export function transcriptPageAnchored(observation, anchor, through = observation.cursor) {
+  if (!Number.isSafeInteger(anchor) || !Number.isSafeInteger(through) || anchor < 0 || anchor > through || through > observation.cursor) return null
+  const events = observation.events
+  const cursor = [anchor, 0, 0]
+  const budget = transcriptBudget()
+  const after = transcriptForward(observation, events, cursor, through, budget, anchor)
+  if (after.parts.length === 0) return null
+  const before = transcriptBackward(observation, events, cursor, through, budget)
+  return { parts: [...before.parts, ...after.parts], through, prev: before.prev, next: after.next }
 }
 
 const transcriptJson = (body, status = 200) => Response.json(body, { status, headers: {
@@ -404,10 +429,14 @@ export function registerSessionTranscript(ctx) {
         const cursor = params.get('cursor')?.split(':')
         const through = params.get('through')
         const direction = params.get('direction')
+        const anchor = params.get('anchor')
         if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$/.test(sessionId ?? '')
           || (cursor !== undefined && (cursor.length !== 3 || !cursor.every(numeric)))
           || (through !== null && through !== '-1' && !numeric(through))
-          || (direction !== null && direction !== 'forward' && direction !== 'backward')) return transcriptJson({ error: '无效的会话读取请求' }, 400)
+          || (direction !== null && direction !== 'forward' && direction !== 'backward')
+          || (anchor !== null && (!numeric(anchor) || direction !== null || cursor !== undefined || params.getAll('anchor').length !== 1))) {
+          return transcriptJson({ error: '无效的会话读取请求' }, 400)
+        }
         const signal = AbortSignal.any([request.signal, lifetime.signal])
         if (signal.aborted) return transcriptJson({ error: '会话读取已取消' }, 408)
         if (active >= TRANSCRIPT_LIMITS.concurrency) return transcriptJson({ error: '会话读取繁忙，请重试' }, 429)
@@ -417,8 +446,11 @@ export function registerSessionTranscript(ctx) {
           observation = await ctx.sessionQuery.observeSession(sessionId, { signal, projectionMode: 'none' })
           if (signal.aborted) return transcriptJson({ error: '会话读取已取消' }, 408)
           if (observation.header.id !== sessionId) return transcriptJson({ error: '会话记录不可用' }, 404)
+          const cut = through === null ? undefined : Number(through)
           const readPage = direction === 'backward' ? transcriptPageBackward : transcriptPage
-          const page = readPage(observation, cursor?.map(Number), through === null ? undefined : Number(through))
+          const page = anchor === null
+            ? readPage(observation, cursor?.map(Number), cut)
+            : transcriptPageAnchored(observation, Number(anchor), cut)
           return page === null ? transcriptJson({ error: '会话记录已经变化，请重新打开' }, 409) : transcriptJson(page)
         } catch (error) {
           if (signal.aborted) return transcriptJson({ error: '会话读取已取消' }, 408)

@@ -132,7 +132,7 @@ const state = {
   expandedMessageIds: new Set(),
   canvasCards: undefined, canvasCardsById: undefined, canvasGraph: undefined, mountedCardIds: new Set(), canvasNeedsCenter: false,
   detailScrollByThread: new Map(), detailThreadId: null, detailTargetCardId: null, detailPageByThread: new Map(),
-  inspectorCardId: null, inspectorOpening: false, inspectorScrollByCard: new Map(),
+  inspectorCardId: null, inspectorOpening: false, inspectorScrollByCard: new Map(), inspectorSelection: 0,
 }
 
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]))
@@ -2548,24 +2548,25 @@ function refreshRegionConnectors() {
 
 function updateRegionStatus() {
   const status = document.querySelector('.region-status')
-  if (!status || !regionView) return
-  let pending = 0
-  let unavailable = 0
-  for (const entry of bodyLoader.wanted.values()) {
-    if (entry.priority === 2 || bodyCache.get(entry.threadId, entry.seq, entry.revision) !== undefined) continue
-    if (bodyLoader.unavailable(entry.threadId, entry.seq, entry.revision)) unavailable++
-    else pending++
+  if (!status) return
+  if (!regionView || state.inspectorCardId !== null) {
+    status.hidden = true
+    return
   }
-  const mounting = regionView.queue.length
+  // Mounting and prefetch are routine during pan, zoom, and projection. Only
+  // surface notices that explain a limit or give the user a recovery action.
+  let unavailable = false
+  for (const entry of bodyLoader.wanted.values()) {
+    if (entry.priority === 2 || !bodyLoader.unavailable(entry.threadId, entry.seq, entry.revision)) continue
+    if (bodyCache.get(entry.threadId, entry.seq, entry.revision) === undefined) { unavailable = true; break }
+  }
   const limited = regionView.total > regionView.cards.length
-  const loading = mounting > 0 || pending > 0
-  status.hidden = !loading && !unavailable && !limited && !regionView.overview
-  status.classList.toggle('is-loading', loading)
-  status.querySelector('span').textContent = loading ? `正在加载此区域 · ${mounting ? `${mounting} 张卡片` : `${pending} 条正文`}`
-    : unavailable ? '部分正文暂未加载，当前显示预览'
-      : limited ? `当前区域显示 ${regionView.cards.length} 张卡片，请放大查看`
-        : '概览模式 · 点击卡片查看完整回答'
-  status.querySelector('button').hidden = unavailable === 0
+  const message = unavailable ? '部分正文暂未加载，当前显示预览'
+    : limited ? `当前区域显示 ${regionView.cards.length} 张卡片，请放大查看` : ''
+  status.hidden = message === ''
+  const label = status.querySelector('span')
+  if (label.textContent !== message) label.textContent = message
+  status.querySelector('button').hidden = !unavailable
 }
 
 function syncCanvasDraft() {
@@ -2657,7 +2658,7 @@ function renderCanvas() {
     : focusedThread === undefined ? '' : '<div class="canvas-focus-empty">该会话及其分支还没有可显示的对话。</div>'
   const canvasTopControls = `<div class="canvas-controls canvas-top-controls" data-morph-key="canvas-top-controls">${canvasScopeControls(threads)}${typeof mergePickPrompt === 'function' ? mergePickPrompt() : ''}
     <button type="button" class="canvas-more-button" data-morph-key="canvas-more-menu" data-canvas-menu="more" title="更多画布操作" aria-label="更多画布操作" aria-haspopup="menu" aria-controls="synapse-canvas-more-menu" aria-expanded="${activeCanvasMenu?.kind === 'more'}"><svg aria-hidden="true" viewBox="0 0 16 16"><circle cx="3" cy="8" r=".8"/><circle cx="8" cy="8" r=".8"/><circle cx="13" cy="8" r=".8"/></svg></button></div>`
-  return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="会话地图，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${focusLabel}${focusEmpty}<div class="drag-merge-status" data-drag-merge-status data-morph-key="drag-merge-status" role="status" aria-live="polite" aria-atomic="true"></div><div class="region-status" role="status" hidden><i aria-hidden="true"></i><span></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspectorDivider}${inspector}</section>`
+  return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="会话地图，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${focusLabel}${focusEmpty}<div class="drag-merge-status" data-drag-merge-status data-morph-key="drag-merge-status" role="status" aria-live="polite" aria-atomic="true"></div><div class="region-status" hidden><span role="status"></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspectorDivider}${inspector}</section>`
 }
 
 function isProcessMessage(message) {
@@ -2777,10 +2778,11 @@ function renderTranscriptToolbar(thread) {
   return `<div class="transcript-toolbar" data-transcript-toolbar data-morph-key="transcript-toolbar:${escapeHtml(thread.id)}"><div class="transcript-status"><span role="status">正在加载最新消息…</span><button type="button" hidden>重试</button></div><nav class="transcript-navigation" aria-label="会话跳转"><button type="button" data-transcript-edge="start">跳到开头</button><button type="button" data-transcript-edge="latest">跳到最新</button></nav></div>`
 }
 
-function renderTranscriptReader(thread, card = null) {
+function renderTranscriptReader(thread, card = null, selection = 0) {
   const question = card?.questionMessage?.sourceSeq
-  const answer = card?.answer?.sourceSeq
-  return `<div class="transcript-reader" data-morph-key="transcript:${escapeHtml(thread.id)}" data-transcript-owned data-transcript-thread="${escapeHtml(thread.id)}" data-transcript-session="${escapeHtml(thread.dshSessionId)}" data-transcript-question="${Number.isSafeInteger(question) ? question : ''}" data-transcript-answer="${Number.isSafeInteger(answer) ? answer : ''}"><div class="transcript-flow" aria-label="完整对话"></div><div class="transcript-live" hidden></div></div>`
+  const answer = (card?.answer ?? card?.error)?.sourceSeq
+  const target = card === null ? '' : `${selection}:${card.id}`
+  return `<div class="transcript-reader" data-morph-key="transcript:${escapeHtml(thread.id)}" data-transcript-owned data-transcript-thread="${escapeHtml(thread.id)}" data-transcript-session="${escapeHtml(thread.dshSessionId)}" data-transcript-selection="${escapeHtml(target)}" data-transcript-question="${Number.isSafeInteger(question) && question >= 0 ? question : ''}" data-transcript-answer="${Number.isSafeInteger(answer) && answer >= 0 ? answer : ''}"><div class="transcript-flow" aria-label="完整对话"></div><div class="transcript-live" hidden></div></div>`
 }
 
 function releaseTranscriptReader() {
@@ -2902,8 +2904,21 @@ function transcriptRemaining(reader) {
     - reader.scroll.clientTop - reader.scroll.clientHeight
 }
 
+function setTranscriptScroll(reader, top) {
+  reader.scroll.scrollTop = Math.max(0, top)
+  reader.scrollTop = reader.scroll.scrollTop
+}
+
 function scrollTranscriptEnd(reader) {
-  reader.scroll.scrollTop = Math.max(0, reader.scroll.scrollTop + transcriptRemaining(reader))
+  setTranscriptScroll(reader, reader.scroll.scrollTop + transcriptRemaining(reader))
+}
+
+function locateTranscriptQuestion(reader) {
+  const row = reader.flow.querySelector(`[data-message-seq="${CSS.escape(reader.anchor)}"]`)
+  if (!row) return
+  // Align within this scrollport only; scrollIntoView can also move the map.
+  const offset = row.getBoundingClientRect().top - reader.scroll.getBoundingClientRect().top - reader.scroll.clientTop
+  setTranscriptScroll(reader, reader.scroll.scrollTop + offset - 8)
 }
 
 function transcriptFlowEnd(reader) {
@@ -2947,9 +2962,16 @@ function scheduleTranscriptPage(reader) {
     reader.frame = 0
     if (activeTranscriptReader !== reader || !state.mapVisible || document.hidden || !reader.element.isConnected) return
     if (reader.scroll.closest('.card-inspector.is-closing')) return
-    if (reader.through === null) { void loadTranscriptPage(reader, reader.mode === 'start' ? 'forward' : 'backward'); return }
+    if (reader.through === null) {
+      void loadTranscriptPage(reader, reader.mode === 'anchor' ? 'anchor' : reader.mode === 'start' ? 'forward' : 'backward')
+      return
+    }
     if (reader.scroll.clientHeight === 0) return
-    if ((reader.next !== null || needsTranscriptTail(reader)) && transcriptRemaining(reader) <= reader.scroll.clientHeight + 240) {
+    const remaining = transcriptRemaining(reader)
+    // Keep a newly located turn still. Fill only if the loaded content cannot
+    // be scrolled down at all, or once the reader moves down on purpose.
+    const allowForward = reader.mode !== 'anchor' || reader.anchorCanPageForward || remaining <= 0
+    if (allowForward && (reader.next !== null || needsTranscriptTail(reader)) && remaining <= reader.scroll.clientHeight + 240) {
       void loadTranscriptPage(reader, 'forward')
     } else if (reader.prev !== null && reader.scroll.scrollTop <= 180) void loadTranscriptPage(reader, 'backward')
   })
@@ -2959,12 +2981,14 @@ async function loadTranscriptPage(reader, direction) {
   if (reader.controller || reader.error || activeTranscriptReader !== reader) return
   const initial = reader.through === null
   const backward = direction === 'backward'
+  const anchored = direction === 'anchor'
   const pinnedThrough = backward ? reader.historyThrough : reader.next !== null ? reader.through : null
   const anticipatedSeq = reader.refreshTo
   const anticipatedTailRevision = reader.tailRevision
-  const cursor = backward ? reader.prev : reader.next ?? (initial ? '0:0:0' : `${reader.through + 1}:0:0`)
+  const cursor = anchored ? null : backward ? reader.prev : reader.next ?? (initial ? '0:0:0' : `${reader.through + 1}:0:0`)
   const url = new URL('../api/synapse/transcript', document.baseURI)
   url.searchParams.set('sessionId', reader.thread.dshSessionId)
+  if (anchored) url.searchParams.set('anchor', reader.anchor)
   if (backward) url.searchParams.set('direction', 'backward')
   if (cursor !== null) url.searchParams.set('cursor', cursor)
   if (pinnedThrough !== null) url.searchParams.set('through', String(pinnedThrough))
@@ -2972,7 +2996,7 @@ async function loadTranscriptPage(reader, direction) {
   reader.controller = controller
   const isCurrent = () => activeTranscriptReader === reader && reader.controller === controller && reader.element.isConnected
   const timer = window.setTimeout(() => controller.abort(), 20_000)
-  setTranscriptStatus(reader, backward ? initial ? '正在加载最新消息…' : '正在加载更早消息…' : '正在加载对话消息…')
+  setTranscriptStatus(reader, anchored ? '正在定位所选问答…' : backward ? initial ? '正在加载最新消息…' : '正在加载更早消息…' : '正在加载对话消息…')
   try {
     // Same-origin iframe requests use Connection's existing HttpOnly cookie.
     // Resolve above /synapse/ to preserve a proxy's mount prefix.
@@ -2980,11 +3004,18 @@ async function loadTranscriptPage(reader, direction) {
     const page = await response.json().catch(() => null)
     if (!isCurrent()) return
     if (response.status === 401 || response.status === 403) throw new Error('请从已登录的 DSH 页面打开 Synapse 后重试。')
+    if (anchored && response.status === 409) {
+      resetTranscriptWindow(reader, 'latest')
+      reader.anchorUnavailable = true
+      scheduleTranscriptPage(reader)
+      return
+    }
     if (!response.ok) throw Object.assign(new Error(page?.error ?? '无法加载 DSH 会话。'), { status: response.status })
-    const continuation = backward ? page?.prev : page?.next
+    const continuations = anchored ? [page?.prev, page?.next] : [backward ? page?.prev : page?.next]
     if (!Array.isArray(page?.parts) || !Number.isSafeInteger(page.through) || page.through < -1
       || (pinnedThrough !== null && page.through !== pinnedThrough)
-      || (continuation !== null && (typeof continuation !== 'string' || !transcriptCursor.test(continuation) || continuation === cursor))) {
+      || continuations.some(value => value !== null && (typeof value !== 'string' || !transcriptCursor.test(value) || value === cursor))
+      || (anchored && !page.parts.some(part => part.kind === 'user' && String(part.seq) === reader.anchor))) {
       throw new Error('会话读取返回了无效的记录。')
     }
     const empty = reader.lastSeq === null
@@ -2992,7 +3023,11 @@ async function loadTranscriptPage(reader, direction) {
     const scrollTopBefore = reader.scroll.scrollTop
     const flowEndBefore = backward && !empty ? transcriptFlowEnd(reader) : 0
     appendTranscriptParts(reader, page.parts, { prepend: backward })
-    if (backward) {
+    if (anchored) {
+      reader.through = reader.historyThrough = page.through
+      reader.prev = page.prev
+      reader.next = page.next
+    } else if (backward) {
       reader.prev = page.prev
       if (initial) reader.through = reader.historyThrough = page.through
     } else {
@@ -3003,13 +3038,19 @@ async function loadTranscriptPage(reader, direction) {
     }
     if (pinnedThrough === null) reader.checkedTailRevision = anticipatedTailRevision
     syncTranscriptLive(reader)
-    setTranscriptStatus(reader, reader.next !== null ? '向下滚动可继续阅读' : reader.prev !== null ? '向上滚动可查看更早消息' : reader.lastSeq === null ? '暂无对话消息' : '')
-    if ((backward && empty) || stayAtEnd) scrollTranscriptEnd(reader)
+    const status = reader.anchorUnavailable ? '未找到所选问答，已显示会话消息。'
+      : reader.selectionKey && !reader.anchor ? '所选提问尚无可定位的记录。'
+      : reader.next !== null && reader.prev !== null ? '上下滚动可阅读其他消息'
+      : reader.next !== null ? '向下滚动可继续阅读'
+      : reader.prev !== null ? '向上滚动可查看更早消息'
+      : reader.lastSeq === null ? '暂无对话消息' : ''
+    setTranscriptStatus(reader, status)
+    if (anchored) locateTranscriptQuestion(reader)
+    else if ((backward && empty) || stayAtEnd) scrollTranscriptEnd(reader)
     else if (backward) {
       // Preserve the same text inside the scroll area even if the toolbar's
       // status changes height and moves the whole scroll area on screen.
-      const flowEndAfter = transcriptFlowEnd(reader)
-      reader.scroll.scrollTop = scrollTopBefore + flowEndAfter - flowEndBefore
+      setTranscriptScroll(reader, scrollTopBefore + transcriptFlowEnd(reader) - flowEndBefore)
     }
   } catch (error) {
     if (!isCurrent()) return
@@ -3031,6 +3072,8 @@ function resetTranscriptWindow(reader, mode) {
   if (reader.frame) window.cancelAnimationFrame(reader.frame)
   reader.frame = 0
   reader.mode = mode
+  reader.anchorUnavailable = false
+  reader.anchorCanPageForward = false
   reader.followLatest = mode === 'latest'
   reader.error = reader.restart = false
   reader.through = reader.historyThrough = reader.next = reader.prev = reader.lastSeq = reader.lastBody = null
@@ -3041,19 +3084,21 @@ function resetTranscriptWindow(reader, mode) {
   reader.live.replaceChildren()
   reader.liveHtml = ''
   reader.live.hidden = true
-  reader.scroll.scrollTop = 0
-  setTranscriptStatus(reader, mode === 'latest' ? '正在加载最新消息…' : '正在加载会话开头…')
+  setTranscriptScroll(reader, 0)
+  setTranscriptStatus(reader, mode === 'anchor' ? '正在定位所选问答…' : mode === 'latest' ? '正在加载最新消息…' : '正在加载会话开头…')
 }
 
 function jumpTranscript(reader, mode) {
   if (reader.through !== null && !reader.error) {
     if (mode === 'start' && reader.prev === null) {
+      reader.mode = 'start'
       reader.followLatest = false
-      reader.scroll.scrollTop = 0
+      setTranscriptScroll(reader, 0)
       scheduleTranscriptPage(reader)
       return
     }
     if (mode === 'latest' && reader.next === null && !needsTranscriptTail(reader)) {
+      reader.mode = 'latest'
       reader.followLatest = true
       scrollTranscriptEnd(reader)
       return
@@ -3074,11 +3119,15 @@ function syncTranscriptReader() {
     releaseTranscriptReader()
     const reader = { element, thread, scroll, toolbar, statusText: status.querySelector('span'), retry: status.querySelector('button'),
       flow: element.querySelector('.transcript-flow'), live: element.querySelector('.transcript-live'),
-      branchControls: state.mode === 'thread', listeners: new AbortController() }
-    resetTranscriptWindow(reader, 'latest')
+      branchControls: state.mode === 'thread', selectionKey: null, listeners: new AbortController() }
     const events = { signal: reader.listeners.signal }
     reader.scroll.addEventListener('scroll', () => {
-      if (reader.through !== null && reader.next === null && reader.scroll.scrollTop > 0 && nearTranscriptEnd(reader)) reader.followLatest = true
+      const top = reader.scroll.scrollTop
+      const movedDown = top > reader.scrollTop
+      reader.scrollTop = top
+      if (movedDown) reader.anchorCanPageForward = true
+      if (!nearTranscriptEnd(reader)) reader.followLatest = false
+      else if (movedDown && reader.through !== null && reader.next === null) reader.followLatest = true
       scheduleTranscriptPage(reader)
     }, { ...events, passive: true })
     toolbar.querySelector('[data-transcript-edge="start"]')?.addEventListener('click', () => jumpTranscript(reader, 'start'), events)
@@ -3102,6 +3151,12 @@ function syncTranscriptReader() {
   }
   const reader = activeTranscriptReader
   reader.thread = thread
+  const selectionKey = element.dataset.transcriptSelection ?? ''
+  if (reader.selectionKey !== selectionKey) {
+    reader.selectionKey = selectionKey
+    reader.anchor = selectionKey ? element.dataset.transcriptQuestion : ''
+    resetTranscriptWindow(reader, reader.anchor ? 'anchor' : 'latest')
+  }
   reader.refreshTo = (thread.messages ?? []).findLast(message => Number.isSafeInteger(message.sourceSeq))?.sourceSeq ?? -1
   syncTranscriptSelection(reader)
   syncTranscriptLive(reader)
@@ -3120,7 +3175,7 @@ function renderCardInspector(card) {
   const legacyAnswer = isDsh ? '' : card.answer !== null
     ? `<article class="card-inspector-answer">${renderMarkdown(card.answer.text, !card.answer.pending)}${card.answer.pending ? '<p class="card-inspector-pending">正在回复</p>' : ''}</article>`
     : card.error === null ? '<p class="card-inspector-pending">等待助手回复</p>' : ''
-  const conversation = isDsh ? renderTranscriptReader(thread, card) : `${legacyError}${legacyAnswer}${messages.map(message => bodyNotice(thread, message)).find(Boolean) ?? ''}`
+  const conversation = isDsh ? renderTranscriptReader(thread, card, state.inspectorSelection) : `${legacyError}${legacyAnswer}${messages.map(message => bodyNotice(thread, message)).find(Boolean) ?? ''}`
   const inlineDraft = inspectorFollowupDraft(card.id)
   const composer = inlineDraft === null ? '' : renderInspectorDraft(inlineDraft)
   const continueAction = card.canContinue === true && inlineDraft === null ? `<button type="button" data-action="open-continue" data-thread="${thread.id}" data-card="${escapeHtml(card.id)}"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M2.5 3.5h11v7h-6l-3.5 2.5v-2.5h-1.5Z"/><path d="M8 5.5v3M6.5 7h3"/></svg>继续追问</button>` : ''
@@ -3168,7 +3223,7 @@ function renderThread() {
   const thread = currentThread()
   if (thread === null) return renderCanvas()
   // Non-DSH legacy rows retain their local pages. The DSH transcript reader
-  // opens directly at the latest message and owns its own scroll position.
+  // opens at the chosen turn when provided, otherwise at the latest message.
   const page = thread.dshSessionId ? null : detailPage(thread)
   const messages = page?.messages ?? []
   const waiting = state.pendingReplies.has(thread.dshSessionId)
@@ -3277,8 +3332,8 @@ function render() {
     document.querySelector('.card-inspector')?.classList.remove('is-opening')
     state.inspectorOpening = false
   })
-  // Legacy details still jump to the chosen card; the native transcript
-  // highlights that turn if visible but opens on the latest conversation.
+  // Legacy details still jump in the local page; the native transcript
+  // seeks its persistent card target through the transcript endpoint.
   const targetCardId = state.detailTargetCardId
   state.detailTargetCardId = null
   if (targetCardId !== null && !app.querySelector('[data-transcript-owned]')) {
@@ -3381,6 +3436,7 @@ function openCardInspector(cardId) {
   }
   state.inspectorOpening = state.inspectorCardId === null
   state.inspectorCardId = cardId
+  state.inspectorSelection = (state.inspectorSelection ?? 0) + 1
 }
 
 function closeCardInspector({ animate = true } = {}) {

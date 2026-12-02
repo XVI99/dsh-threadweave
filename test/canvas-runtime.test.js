@@ -14,6 +14,38 @@ const escapeHtml = value => String(value).replace(/[&<>"]/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;',
 })[character])
 
+test('map region loading is silent; actionable notices never interrupt an open reader', () => {
+  const label = { textContent: '' }
+  const retry = { hidden: true }
+  const notice = { hidden: true, querySelector: selector => selector === 'span' ? label : retry }
+  const failures = new Set([5]) // An unavailable prefetch is not user-visible.
+  const context = vm.createContext({
+    document: { querySelector: () => notice },
+    state: { inspectorCardId: null },
+    regionView: { queue: ['card'], cards: ['card'], total: 1, overview: true },
+    bodyLoader: { wanted: new Map([[4, { seq: 4, priority: 1 }], [5, { seq: 5, priority: 2 }]]), unavailable: (_, seq) => failures.has(seq) },
+    bodyCache: { get: () => undefined },
+  })
+  vm.runInContext(snippet('function updateRegionStatus(', 'function syncCanvasDraft('), context)
+  context.updateRegionStatus()
+  assert.equal(notice.hidden, true)
+  assert.equal(label.textContent, '')
+  context.regionView.total = 5
+  context.updateRegionStatus()
+  assert.equal(notice.hidden, false)
+  assert.match(label.textContent, /放大查看/)
+  assert.equal(retry.hidden, true)
+  failures.add(4)
+  context.state.inspectorCardId = 'card'
+  context.updateRegionStatus()
+  assert.equal(notice.hidden, true)
+  context.state.inspectorCardId = null
+  context.updateRegionStatus()
+  assert.equal(notice.hidden, false)
+  assert.match(label.textContent, /显示预览/)
+  assert.equal(retry.hidden, false)
+})
+
 // Check the rendered behavior, without fixing CSS, SVG paths or which
 // rendering function owns a particular update.
 test('clamps the canvas zoom to a 20% floor and a 400% ceiling', () => {
