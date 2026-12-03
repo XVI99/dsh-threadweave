@@ -77,7 +77,7 @@ window.__ModuleLoader__.load({
 
     // The Gateway's remote service and the mounted Session namespace are
     // separate Cordis keys. Accessing ctx.remote.session requires both.
-    module.exports.inject = ['sessions', 'workspaces', 'uiWorkspace', 'uiConversation', 'layout', 'connection', 'remote', 'remote.session']
+    module.exports.inject = ['sessions', 'workspaces', 'uiWorkspace', 'uiConversation', 'uiSession', 'layout', 'connection', 'remote', 'remote.session']
     module.exports.apply = ctx => {
       const pendingForks = new Map()
       const forkOperations = new Map()
@@ -493,6 +493,8 @@ window.__ModuleLoader__.load({
         overlay.classList.remove('is-opening')
         overlay.hidden = true
         clearLiveSessions()
+        clearAnswerSessions()
+        lastRunningSessions = null
         setView('dialog')
         send('synapse:map-closed')
       }
@@ -607,6 +609,58 @@ window.__ModuleLoader__.load({
       // Always runs after `syncLiveSessions`, so a newly attached Session gets
       // its first report here rather than publishing twice on the same sync.
       const publishLiveSessions = () => { for (const id of liveSessions.keys()) publishLiveSession(id) }
+      let lastRunningSessions = null
+      const publishRunningSessions = (force = false) => {
+        if (overlay.hidden || disposed) return
+        const list = ctx.sessions.list.getSnapshot()
+        const sessionIds = list.ids.filter(id => list.byId[id]?.running === true).sort()
+        const signature = JSON.stringify(sessionIds)
+        if (!force && signature === lastRunningSessions) return
+        lastRunningSessions = signature
+        send('synapse:running-sessions', { sessionIds })
+      }
+      // Read the same live pending-interaction source as DSH's sidebar. Only
+      // relay session IDs, never the question, choices, or answering capability.
+      const sessionStatus = ctx.uiSession?.sessionStatus
+      const answerSessions = new Map()
+      let lastAnswerSessions = null
+      const clearAnswerSessions = () => {
+        for (const record of answerSessions.values()) record.unsubscribe()
+        answerSessions.clear()
+        lastAnswerSessions = null
+      }
+      const publishAnswerSessions = (force = false) => {
+        if (overlay.hidden || disposed) return
+        const sessionIds = []
+        for (const [id, { interaction }] of answerSessions) {
+          const status = interaction.getSnapshot()
+          if (status.state === 'open' && status.channel === 'waterfall' && !status.closed) sessionIds.push(id)
+        }
+        sessionIds.sort()
+        const signature = JSON.stringify(sessionIds)
+        if (!force && signature === lastAnswerSessions) return
+        lastAnswerSessions = signature
+        send('synapse:answer-waiting', { sessionIds })
+      }
+      const syncAnswerSessions = (force = false) => {
+        if (overlay.hidden || disposed) return
+        const pending = new Map()
+        for (const [id, row] of sessionStatus?.getSnapshot() ?? []) {
+          const interaction = row.pendingInteraction
+          if (interaction?.kind === 'question' && typeof interaction.getSnapshot === 'function' && typeof interaction.subscribe === 'function') pending.set(id, interaction)
+        }
+        for (const [id, old] of answerSessions) {
+          if (old.interaction === pending.get(id)) continue
+          old.unsubscribe()
+          answerSessions.delete(id)
+        }
+        // A question seat may be published before the answer channel attaches.
+        // Observe the seat as well as the registry to catch attach and settlement.
+        for (const [id, interaction] of pending) {
+          if (!answerSessions.has(id)) answerSessions.set(id, { interaction, unsubscribe: interaction.subscribe(() => publishAnswerSessions()) })
+        }
+        publishAnswerSessions(force)
+      }
       const sameSnapshot = (a, b) => a !== null && a.size === b.size && [...b].every(([id, value]) => a.get(id) === value)
       const syncBatches = snapshot => {
         const batches = []
@@ -730,10 +784,12 @@ window.__ModuleLoader__.load({
         const dark = document.body?.hasAttribute?.('data-ds-dark-theme') === true
         send('synapse:theme', { dark })
       }
-      const syncCurrentSession = () => {
+      const syncCurrentSession = (forceActivity = false) => {
         syncSessions()
         syncLiveSessions()
+        publishRunningSessions(forceActivity === true)
         publishLiveSessions()
+        syncAnswerSessions(forceActivity === true)
         if (!overlay.hidden) {
           syncTheme()
           send('synapse:workspaces', { workspaces: workspaceSnapshot(ctx), archivedSessionIds: archivedSessionIds(ctx) })
@@ -742,13 +798,13 @@ window.__ModuleLoader__.load({
       }
       let mapOpenFallback = 0
       let mapOpening = false
-      const showMapOverlay = () => {
+      const showMapOverlay = (forceActivity = false) => {
         window.clearTimeout(mapOpenFallback)
         mapOpening = false
         overlay.hidden = false
         overlay.classList.remove('is-opening')
         resumeSync()
-        syncCurrentSession()
+        syncCurrentSession(forceActivity)
         syncHostSidebar(true)
         syncHostChrome()
       }
@@ -780,7 +836,8 @@ window.__ModuleLoader__.load({
         if (event.origin !== location.origin || event.source !== frame.contentWindow || event.data?.source !== 'dsh-synapse') return
         if (event.data.type === 'synapse:close') return close()
         if (event.data.type === 'synapse:map-ready') {
-          showMapOverlay()
+          // The iframe can drop snapshots received before it became visible.
+          showMapOverlay(true)
           syncHostSidebar(true)
           syncHostChrome()
           ensureDragHole()
@@ -795,7 +852,9 @@ window.__ModuleLoader__.load({
         }
         if (event.data.type === 'synapse:request-current') {
           send(overlay.hidden ? 'synapse:map-closed' : 'synapse:map-visible')
+          publishRunningSessions(true)
           publishLiveSessions()
+          syncAnswerSessions(true)
           send('synapse:workspaces', { workspaces: workspaceSnapshot(ctx), archivedSessionIds: archivedSessionIds(ctx) })
           return send('synapse:current-session', { session: currentSession(ctx) })
         }
@@ -962,6 +1021,7 @@ window.__ModuleLoader__.load({
       }
       const unsubscribeSessions = ctx.sessions.list.subscribe(syncCurrentSession)
       const unsubscribeWorkspaces = ctx.workspaces.list.subscribe(syncCurrentSession)
+      const unsubscribeStatus = sessionStatus?.subscribe(() => syncAnswerSessions())
       dialogButton.addEventListener('click', close)
       mapButton.addEventListener('click', open)
       frame.addEventListener('load', onFrameLoad)
@@ -986,7 +1046,9 @@ window.__ModuleLoader__.load({
         themeObserver?.disconnect()
         unsubscribeSessions()
         unsubscribeWorkspaces()
+        unsubscribeStatus?.()
         clearLiveSessions()
+        clearAnswerSessions()
         acknowledgedSessions.clear()
         uncertainSessions.clear()
         window.clearTimeout(convergeSwitchLater)

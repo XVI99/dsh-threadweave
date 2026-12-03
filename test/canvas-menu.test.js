@@ -75,6 +75,7 @@ function harness(kind = 'zoom') {
     fitCanvasCards: selected => calls.push(['fit', Boolean(selected)]),
     focusActiveCard: () => calls.push(['focus']),
     openShortcutHelp: () => calls.push(['help']),
+    invalidateCanvasGraph: () => calls.push(['layout']),
     resetCardPositions: () => calls.push(['positions']),
     resetCanvasCamera: () => calls.push(['camera']),
     render: () => calls.push(['render']),
@@ -150,7 +151,21 @@ test('outside pointerdown closes the menu without taking focus back', () => {
   assert.equal(h.document.activeElement, focused)
   h.open()
   h.choose(0)
-  assert.deepEqual(h.calls, [['positions'], ['camera'], ['render']])
+  assert.deepEqual(h.calls, [['layout'], ['render']])
+})
+
+test('auto layout leaves manual positions alone; clearing them requires separate confirmation', () => {
+  const h = harness('more')
+  h.context.state.cardPositions = new Map([['pinned', { x: 155, y: -370 }]])
+  let confirmed = false
+  h.window.confirm = () => confirmed
+  h.context.performCanvasAction('layout')
+  assert.deepEqual(h.calls, [['layout'], ['render']])
+  h.context.performCanvasAction('reset-card-positions')
+  assert.equal(h.calls.length, 2)
+  confirmed = true
+  h.context.performCanvasAction('reset-card-positions')
+  assert.deepEqual(h.calls.slice(2), [['positions'], ['render']])
 })
 
 test('zoom label updates preserve the menu arrow and announce the new value', () => {

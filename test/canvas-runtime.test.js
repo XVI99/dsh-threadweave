@@ -14,6 +14,31 @@ const escapeHtml = value => String(value).replace(/[&<>"]/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;',
 })[character])
 
+test('activity updates invalidate only mounted latest cards and survive a workspace switch', () => {
+  let updates = 0
+  const context = vm.createContext({
+    document: { hidden: false },
+    state: { mode: 'canvas', mapVisible: true, answerWaitingSessions: new Set(), runningSessions: new Set() },
+    canvasGraphCache: { latestByThread: new Map([['a', { id: 'new-a', dshSessionId: 'a' }], ['b', { id: 'new-b', dshSessionId: 'b' }]]) },
+    regionElements: new Map([['old-a', {}], ['new-a', {}], ['new-b', {}]]),
+    regionDirtyCards: new Set(),
+    syncCanvasViewport: () => { updates++ },
+  })
+  vm.runInContext(snippet('function updateCardActivitySessions(', 'function updateRegionStatus('), context)
+  context.updateCardActivitySessions('answerWaitingSessions', ['a'])
+  assert.deepEqual([...context.regionDirtyCards], ['new-a'])
+  context.regionDirtyCards.clear()
+  context.updateCardActivitySessions('answerWaitingSessions', ['a', 'a'])
+  assert.equal(updates, 1)
+  context.updateCardActivitySessions('runningSessions', ['b', 'elsewhere'])
+  assert.deepEqual([...context.regionDirtyCards], ['new-b'])
+  assert.deepEqual([...context.state.runningSessions], ['b', 'elsewhere'])
+  context.regionDirtyCards.clear()
+  context.updateCardActivitySessions('runningSessions', ['elsewhere'])
+  assert.deepEqual([...context.regionDirtyCards], ['new-b'])
+  assert.equal(updates, 3)
+})
+
 test('map region loading is silent; actionable notices never interrupt an open reader', () => {
   const label = { textContent: '' }
   const retry = { hidden: true }

@@ -279,6 +279,7 @@ async function loadBridge(options = {}) {
     workspaces,
     uiWorkspace,
     uiConversation,
+    uiSession: options.uiSession,
     connection: { rpc: { call: async (channel, method, args) => {
       record(calls.flow, { action: method, channel, ...args.request })
       if (options.rpc !== undefined) return options.rpc(method, args.request)
@@ -328,6 +329,7 @@ async function loadBridge(options = {}) {
   let clock = 0
   let nextTimer = 0
   const timers = new Map()
+  const frames = []
   const settle = () => new Promise(resolve => setImmediate(resolve))
   const advance = async milliseconds => {
     const target = clock + milliseconds
@@ -355,7 +357,7 @@ async function loadBridge(options = {}) {
       return id
     },
     clearTimeout: id => { timers.delete(id) },
-    requestAnimationFrame: callback => { callback(); return 1 },
+    requestAnimationFrame: callback => { if (options.deferFrames) frames.push(callback); else callback(); return 1 },
   }
 
   let factory
@@ -409,6 +411,8 @@ async function loadBridge(options = {}) {
     dispose: () => dispose(),
     advance,
     settle,
+    openMap: () => shell.querySelector('[data-view="map"]').dispatch('click', {}),
+    flushFrames: () => { for (const callback of frames.splice(0)) callback() },
     setSession: row => { rows.set(row.id, row) },
     deleteSession: id => { rows.delete(id) },
     workspaceChanged: () => { for (const listener of [...workspaceListeners]) listener() },
@@ -435,7 +439,7 @@ async function loadBridge(options = {}) {
 test('declares the required Client services it calls', async () => {
   const bridge = await loadBridge()
 
-  assert.deepEqual(bridge.inject, ['sessions', 'workspaces', 'uiWorkspace', 'uiConversation', 'layout', 'connection', 'remote', 'remote.session'])
+  assert.deepEqual(bridge.inject, ['sessions', 'workspaces', 'uiWorkspace', 'uiConversation', 'uiSession', 'layout', 'connection', 'remote', 'remote.session'])
 })
 
 test('mounts one switch and one hidden map overlay into the page', async () => {
@@ -487,6 +491,52 @@ test('syncs every catalogued session to the canvas endpoint', async () => {
     { id: 'session-a', title: 'A', cwd: '/a', parentId: null, blank: false },
     { id: 'session-b', title: 'B', cwd: '/a', parentId: 'session-a', blank: true },
   ])
+})
+
+test('reports only currently answerable native questions and releases the observation when the map closes', async () => {
+  const store = initial => {
+    let snapshot = initial
+    const listeners = new Set()
+    return {
+      getSnapshot: () => snapshot,
+      subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn) },
+      set: value => { snapshot = value; for (const fn of listeners) fn() },
+      listeners,
+    }
+  }
+  const open = { state: 'open', channel: 'waterfall', closed: false }
+  const question = Object.assign(store({ ...open, channel: 'none' }), { kind: 'question', questions: ['not forwarded'] })
+  const other = Object.assign(store(open), { kind: 'approval' })
+  const continued = Object.assign(store({ ...open, state: 'continued', channel: 'rpc' }), { kind: 'question' })
+  const plan = Object.assign(store(open), { kind: 'plan-review' })
+  const initial = new Map([['question', { pendingInteraction: question }], ['approval', { pendingInteraction: other }],
+    ['review', { pendingInteraction: plan }], ['continued', { pendingInteraction: continued }], ['running', { running: true }]])
+  const sessionStatus = store(initial)
+  const bridge = await loadBridge({ uiSession: { sessionStatus } })
+  const reports = () => bridge.postedOf('synapse:answer-waiting').map(row => row.sessionIds)
+  bridge.message({ type: 'synapse:map-ready' })
+  assert.deepEqual(reports(), [[]])
+  question.set(open)
+  question.set({ ...open, countdown: { remainingMs: 500 } })
+  assert.deepEqual(reports(), [[], ['question']])
+  assert.deepEqual(bridge.postedOf('synapse:answer-waiting').at(-1), { source: 'dsh-synapse', type: 'synapse:answer-waiting', sessionIds: ['question'] })
+  assert.deepEqual(bridge.calls.retain, [])
+  question.set({ ...open, channel: 'none' }) // Reply/cancellation ended the wait.
+  assert.deepEqual(reports().at(-1), [])
+  question.set(open)
+  sessionStatus.set(new Map())
+  assert.equal(question.listeners.size, 0)
+  assert.deepEqual(reports().at(-1), [])
+  sessionStatus.set(initial)
+  bridge.message({ type: 'synapse:open-session', sessionId: 'question' })
+  assert.equal(question.listeners.size, 0)
+  assert.deepEqual(bridge.calls.opened, ['question'])
+  bridge.message({ type: 'synapse:map-ready' })
+  assert.equal(question.listeners.size, 1)
+  assert.deepEqual(reports().at(-1), ['question'])
+  bridge.dispose()
+  assert.equal(question.listeners.size, 0)
+  assert.equal(sessionStatus.listeners.size, 0)
 })
 
 test('activates a session through the Workspace UI without closing the map', async () => {
@@ -585,6 +635,53 @@ test('rejects an empty message without acquiring a reference', async () => {
 
   assert.deepEqual(bridge.calls.retain, [])
   assert.equal(bridge.postedOf('synapse:bridge-error')[0].message, '消息不能为空')
+})
+
+test('publishes the authoritative running set independently of chat, including stop and reopen', async () => {
+  const bridge = await loadBridge({ chatUnavailable: true, sessions: [
+    sessionRow('session-a', { running: true }), sessionRow('session-b', { running: true }), sessionRow('session-idle'),
+  ] })
+  const reports = () => bridge.postedOf('synapse:running-sessions').map(row => row.sessionIds)
+  bridge.message({ type: 'synapse:map-ready' })
+  assert.deepEqual(reports(), [['session-a', 'session-b']])
+  bridge.listChanged() // no status change
+  assert.equal(reports().length, 1)
+  bridge.setRunning('session-a', false)
+  bridge.listChanged()
+  assert.deepEqual(reports().at(-1), ['session-b'])
+  bridge.deleteSession('session-b')
+  bridge.listChanged()
+  assert.deepEqual(reports().at(-1), [])
+  bridge.message({ type: 'synapse:close' })
+  bridge.setRunning('session-idle', true)
+  bridge.listChanged()
+  assert.equal(reports().length, 3)
+  bridge.message({ type: 'synapse:map-ready' })
+  bridge.message({ type: 'synapse:request-current' })
+  assert.deepEqual(reports().slice(-2), [['session-idle'], ['session-idle']])
+  bridge.dispose()
+})
+
+test('resends activity snapshots if they were first posted before the map became visible', async () => {
+  const question = {
+    kind: 'question',
+    getSnapshot: () => ({ state: 'open', channel: 'waterfall', closed: false }),
+    subscribe: () => () => {},
+  }
+  const bridge = await loadBridge({ deferFrames: true, sessions: [sessionRow('live', { running: true })], uiSession: {
+    sessionStatus: { getSnapshot: () => new Map([['live', { pendingInteraction: question }]]), subscribe: () => () => {} },
+  } })
+  const activity = () => bridge.posted.filter(row => ['synapse:running-sessions', 'synapse:answer-waiting'].includes(row.type)).map(({ type, sessionIds }) => [type, sessionIds])
+  const expected = [['synapse:running-sessions', ['live']], ['synapse:answer-waiting', ['live']]]
+  bridge.openMap()
+  bridge.listChanged() // Can arrive before the opening animation frame.
+  assert.deepEqual(activity(), expected)
+  assert.equal(bridge.postedOf('synapse:map-opened').length, 0)
+  bridge.flushFrames()
+  assert.equal(bridge.postedOf('synapse:map-opened').length, 1)
+  bridge.message({ type: 'synapse:map-ready' })
+  assert.deepEqual(activity(), [...expected, ...expected])
+  bridge.dispose()
 })
 
 test('mirrors the streaming reply the activated Chat view publishes', async () => {
@@ -969,6 +1066,7 @@ test('declares the client package of every service the bridge injects', async ()
     workspaces: '@deepseek-ai/dsh-api-workspace-controller',
     uiWorkspace: '@deepseek-ai/dsh-client-ui-workspace',
     uiConversation: '@deepseek-ai/dsh-client-ui-conversation',
+    uiSession: '@deepseek-ai/dsh-client-ui-session',
     layout: '@deepseek-ai/dsh-client-ui-layout',
     connection: '@deepseek-ai/dsh-client-connection',
     remote: '@deepseek-ai/dsh-api-gateway',

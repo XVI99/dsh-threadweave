@@ -16,6 +16,6 @@ corepack pnpm test
 
 ## 0.1.0 beta distribution
 
-This beta is for GitHub and local checkout installs, not npm. Run the local checks and verify that the package name is `dsh-threadweave`, the version matches the intended Git tag (for example `0.1.0-beta.2`), and the patch entry ID is `threadweave`. Once the release is pushed to GitHub, verify the [GitHub installation](en/README.md#install) in a separate profile without upstream Synapse.
+This beta is for GitHub and local checkout installs, not npm. Run the local checks and verify that the package name is `dsh-threadweave`, the Git tag is `v` followed by the manifest version, and the patch entry ID is `threadweave`. Once the release is pushed to GitHub, verify the [GitHub installation](en/README.md#install) in a separate profile without upstream Synapse.
 
 Keep the [upstream attribution](../README.md#上游与许可--upstream-and-license) and the original [MIT license](../LICENSE). See [Architecture](architecture.md) for runtime and data boundaries.

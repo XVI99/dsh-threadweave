@@ -104,10 +104,11 @@ function harness() {
   window.clearTimeout = id => timers.delete(id)
   const dataCard = { id: 'a', position: { x: 100, y: 200 }, source: { sessionId: 'one', atSeq: 1 } }
   const dataTarget = { id: 'b', position: { x: 400, y: 200 }, source: { sessionId: 'two', atSeq: 1 } }
+  const reflows = []
   const context = vm.createContext({
     document, window, app, Element, HTMLElement, HTMLTextAreaElement, HTMLFormElement, HTMLDialogElement,
     performance: { now: () => now },
-    state: { zoom: .5, mode: 'canvas', mapVisible: true, canvasCamera: { x: -20, y: 30 }, draft: null,
+    state: { zoom: .5, mode: 'canvas', mapVisible: true, canvasCamera: { x: -20, y: 30 }, draft: null, workspace: { threads: [] },
       canvasCardsById: new Map([['a', dataCard], ['b', dataTarget]]), inspectorCardId: null },
     mergeCardSource: card => card?.source ?? null,
     openCardMergeDraft: (from, to) => merges.push({ from, to, originalRestored: card.style.left === '100px' && card.style.top === '200px', dragging: context.state.dragging }),
@@ -115,6 +116,8 @@ function harness() {
     canvasGraphCache: { index: { set() {} } }, regionView: null,
     activeSelectMenu: null, activeCanvasMenu: null, canvasZoomAnimation: null, pendingWheelPan: null,
     refreshCardConnectors() {}, applyCanvasTransform() {}, syncCanvasViewport() {}, deferCanvasRefresh() {},
+    invalidateCanvasGraph: () => reflows.push('invalidate'), visibleThreads: threads => threads,
+    ensureCanvasGraph: () => reflows.push('reflow'), syncCanvasDraft: () => reflows.push('draft'),
     rememberCardPosition: (id, position, aliases) => saves.push({ id, position: plain(position), aliases: [...aliases] }),
     cancelCanvasZoom() {}, closeSelectMenu() {}, closeCanvasMenu() {}, closeCardInspector() {},
     zoomCanvasAtCenter: delta => actions.push(['zoom', delta]),
@@ -129,7 +132,7 @@ function harness() {
   ].join('\n'), context)
   const pointer = (type, fields = {}) => ({ pointerId: 1, button: 0, clientX: 10, clientY: 10, target: title, ...fields })
   return {
-    context, state: context.state, viewport, title, card, dataCard, dataTarget, targetCard, status, merges, saves, frames, timers, document, window, app, actions,
+    context, state: context.state, viewport, title, card, dataCard, dataTarget, targetCard, status, merges, saves, frames, timers, document, window, app, actions, reflows,
     down: fields => app.dispatch('pointerdown', pointer('pointerdown', fields)),
     move: fields => document.dispatch('pointermove', pointer('pointermove', fields)),
     up: fields => document.dispatch('pointerup', pointer('pointerup', fields)),
@@ -169,8 +172,12 @@ test('only primary left title drags move cards, and subthreshold clicks never sa
   h.step()
   assert.deepEqual(plain(h.dataCard.position), { x: 120, y: 210 })
   assert.equal(h.card.hasPointerCapture(1), true)
+  assert.deepEqual(h.reflows, [])
   h.up({ clientX: 25, clientY: 20 })
   assert.deepEqual(h.saves, [{ id: 'a', position: { x: 130, y: 220 }, aliases: ['alias'] }])
+  assert.deepEqual(h.reflows, ['invalidate', 'reflow'])
+  assert.deepEqual(plain(h.state.canvasCamera), { x: -20, y: 30 })
+  assert.equal(h.state.zoom, .5)
   assert.equal(h.card.hasPointerCapture(1), false)
   assert.equal(h.state.dragging, false)
 })
@@ -186,6 +193,7 @@ test('Escape restores an unfinished card drag and cleans up pending frames', () 
   assert.equal(h.frames.size, 0)
   assert.equal(h.card.hasPointerCapture(1), false)
   assert.deepEqual(h.saves, [])
+  assert.deepEqual(h.reflows, [])
   assert.equal(h.document.listeners.get('pointermove').size, 0)
   h.move({ clientX: 100 })
   assert.equal(h.frames.size, 0)
@@ -221,7 +229,7 @@ function assertMergeIdle(h) {
 }
 
 const overTarget = { clientX: 230, clientY: 25 }
-test('merge becomes ready after 3 continuous seconds but opens only on release over that card', () => {
+test('merge highlights immediately, becomes ready at 750 ms, and only opens on release', () => {
   const h = harness()
   h.down()
   h.move(overTarget)
@@ -230,12 +238,14 @@ test('merge becomes ready after 3 continuous seconds but opens only on release o
   assert.equal(h.card.classes.has('drag-merge-source'), true)
   assert.equal(h.targetCard.classes.has('drag-merge-target'), true)
   assert.equal(h.status.attributes.get('data-drag-merge-phase'), 'holding')
-  h.advance(2999)
+  assert.match(h.status.textContent, /停留片刻以合并/)
+  h.advance(749)
   h.move({ ...overTarget, clientX: 240 }) // Another point on the same card does not restart the hold.
   assert.equal(h.targetCard.classes.has('is-merge-ready'), false)
   h.advance(1)
   assert.equal(h.targetCard.classes.has('is-merge-ready'), true)
   assert.equal(h.status.attributes.get('data-drag-merge-phase'), 'ready')
+  assert.match(h.status.textContent, /松开以合并/)
   h.advance(5000)
   assert.deepEqual(h.merges, [])
   h.up(overTarget)
@@ -250,13 +260,13 @@ test('leaving a merge target restarts the entire hold, including coalesced excur
   const h = harness()
   h.down()
   h.move(overTarget)
-  h.advance(2500)
+  h.advance(500)
   h.move({ clientX: 130 })
   assertMergeIdle(h)
   h.move(overTarget)
-  h.advance(2500)
+  h.advance(500)
   h.move({ ...overTarget, getCoalescedEvents: () => [{ clientX: 130, clientY: 10 }, overTarget] })
-  h.advance(2999)
+  h.advance(749)
   assert.equal(h.targetCard.classes.has('is-merge-ready'), false)
   h.advance(1)
   assert.equal(h.targetCard.classes.has('is-merge-ready'), true)
@@ -269,7 +279,7 @@ test('drop coordinates are rechecked and early drops do not stack on an eligible
   const h = harness()
   h.down()
   h.move(overTarget)
-  h.advance(2999)
+  h.advance(749)
   h.up(overTarget)
   assert.deepEqual(h.merges, [])
   assert.deepEqual(h.saves, [])
@@ -278,7 +288,7 @@ test('drop coordinates are rechecked and early drops do not stack on an eligible
 
   h.down()
   h.move(overTarget)
-  h.advance(3000)
+  h.advance(750)
   assert.equal(h.targetCard.classes.has('is-merge-ready'), true)
   h.up({ clientX: 130 }) // No preceding move: use the pointerup sample, not the remembered target.
   assert.deepEqual(h.merges, [])
@@ -288,17 +298,17 @@ test('drop coordinates are rechecked and early drops do not stack on an eligible
 
 test('Escape, pointercancel and lost capture cancel both pending and ready merges', () => {
   for (const cancel of [h => h.key('Escape'), h => h.cancel(), h => h.card.dispatch('lostpointercapture', { pointerId: 1 })]) {
-    for (const elapsed of [1000, 3000]) {
+    for (const elapsed of [250, 750]) {
       const h = harness()
       h.down()
       h.move(overTarget)
       h.step()
       h.advance(elapsed)
-      assert.equal(h.targetCard.classes.has('is-merge-ready'), elapsed === 3000)
+      assert.equal(h.targetCard.classes.has('is-merge-ready'), elapsed === 750)
       cancel(h)
       assertMergeIdle(h)
       h.up(overTarget)
-      h.advance(3000)
+      h.advance(750)
       assert.deepEqual(h.merges, [])
       assert.deepEqual(h.saves, [])
       assert.deepEqual(plain(h.dataCard.position), { x: 100, y: 200 })
@@ -318,7 +328,7 @@ test('pending, identical or unavailable answer sources never arm a merge', () =>
     h.down()
     h.move(overTarget)
     assertMergeIdle(h)
-    h.advance(3000)
+    h.advance(750)
     h.up(overTarget)
     assert.deepEqual(h.merges, [])
     assert.equal(h.saves.length, 1)

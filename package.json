@@ -1,8 +1,8 @@
 {
   "name": "dsh-threadweave",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "private": true,
-  "synapseBuild": "threadweave-0.1.0-beta.2",
+  "synapseBuild": "threadweave-0.1.0-beta.3",
   "description": "ThreadWeave: an independent Synapse fork for branching and combining DSH conversations.",
   "repository": { "type": "git", "url": "git+https://github.com/XVI99/dsh-threadweave.git" },
   "homepage": "https://github.com/XVI99/dsh-threadweave",
@@ -55,6 +55,7 @@
         "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session",
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-ui-layout"
       ],

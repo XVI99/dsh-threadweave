@@ -1,4 +1,4 @@
-# ThreadWeave 0.1.0-beta.2 user guide
+# ThreadWeave 0.1.0-beta.3 user guide
 
 ThreadWeave adds a session map to DeepSeek Harness (DSH). Use the canvas to retrace follow-ups, explore branches, or pick up a conversation in native DSH chat.
 
@@ -33,7 +33,7 @@ Select text in an answer and choose **追问** (Follow Up) to bring it into the 
 
 ## Start a chat from two cards
 
-Open the first answered card, choose **关联另一张卡** (Link Another Card), and select the second. Or drag the first card’s title over the second, hold for three seconds, and release when prompted.
+Open the first answered card, choose **关联另一张卡** (Link Another Card), and select the second. Or drag the first card’s title over the second. The target highlights immediately; hold for about 0.75 seconds and release when the bold outline and release prompt appear.
 
 When you send the new prompt, the text through each selected answer becomes context for the model in the new chat. The source chats are neither changed nor replayed. Images, file contents, tool calls, and tool results are not copied. If the context exceeds the length limit, the message is not sent; choose earlier cards instead.
 

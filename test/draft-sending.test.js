@@ -52,7 +52,7 @@ function harness() {
   let html = ''
   const context = vm.createContext({
     Element, HTMLElement, HTMLSelectElement, HTMLInputElement,
-    state,
+    state, CARD_HEIGHT: 276, CARD_GAP_Y: 42,
     canvasGraphCache: { allById: new Map(), allCards: cards, hiddenIds: new Set() },
     localStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) },
     document: { querySelector: () => null },
@@ -185,7 +185,7 @@ test('branch retries cleanup and model failures on the same child and projects o
   assert.deepEqual([...h.state.pendingReplies.keys()], [h.child.dshSessionId])
   assert.deepEqual(h.histories, ['projected-child'])
   assert.deepEqual(h.anchorCalls, [[h.child.dshSessionId, 'a:turn:1']])
-  assert.deepEqual(h.apiCalls, [{ path: `/synapse/api/threads/${h.parent.id}/branch`, method: 'POST', body: { title: '分支问题 D', dshSessionId: h.child.dshSessionId, dshSessionTitle: 'DSH 分支', position: { x: 385, y: 50 } } }])
+  assert.deepEqual(h.apiCalls, [{ path: `/synapse/api/threads/${h.parent.id}/branch`, method: 'POST', body: { title: '分支问题 D', dshSessionId: h.child.dshSessionId, dshSessionTitle: 'DSH 分支', position: { x: 385, y: 368 } } }])
   assert.deepEqual(h.posts, [])
 })
 
