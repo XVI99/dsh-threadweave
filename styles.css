@@ -746,7 +746,14 @@ button.primary:hover { border-color: #000; background: #000; color: #fff; }
 :root { --canvas-control-accent: #2563eb; --canvas-control-tint: #e8f0ff; }
 [data-theme="dark"] { --canvas-control-accent: #7ea6f5; --canvas-control-tint: #1e2a44; }
 [data-skin] { --canvas-control-accent: var(--skin-accent); --canvas-control-tint: var(--skin-tint); }
-.connectors path.merge-connector { stroke: var(--canvas-control-accent); stroke-dasharray: 7 3 2 3; pointer-events: none; }
+.connectors path.merge-connector { stroke: var(--merge-hover-outline); stroke-dasharray: 7 4; opacity: .42; pointer-events: none; }
+.connectors path.merge-connector.is-merge-highlighted { stroke-width: 2.5; opacity: 1; }
+.thread-card.merge-card .thread-card-head .topic-dot { border-radius: 1px; background: var(--merge-hover-outline); transform: rotate(45deg); }
+.thread-meta .card-merge-badge { color: var(--merge-hover-ink); font-weight: 700; }
+@media (forced-colors: active) {
+  .connectors path.merge-connector.is-merge-highlighted { stroke: Highlight; }
+  .thread-card.merge-card .topic-dot { outline: 1px solid CanvasText; }
+}
 .canvas-controls button, .canvas-action-menu button { border-color: transparent; border-radius: 6px; background: transparent; color: var(--select-text); }
 .canvas-controls button { display: inline-flex; min-width: 32px; height: 32px; min-height: 32px; align-items: center; justify-content: center; gap: 4px; padding: 0 8px; font-size: 12px; white-space: nowrap; }
 .canvas-controls button:hover, .canvas-action-menu button:hover, .canvas-action-menu button:focus { border-color: transparent; background: var(--select-hover); color: var(--select-text); }

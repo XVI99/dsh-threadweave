@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { createHash, randomUUID } from 'node:crypto'
 import test from 'node:test'
+import { mergeContextMessage, mergeSourcesFromEvent } from '../merge-context.js'
 import { registerSessionActions } from '../session-actions.js'
 
 const route = 'synapse/sendDraft'
@@ -13,32 +15,39 @@ const input = (id, kind = 'user', rpcId) => ({ id, source: { kind, rpcId } })
 function agent(id, overrides = {}) {
   const operations = []
   const events = []
-  const append = (type, data) => { events.push({ type, data, seq: events.length }) }
+  const append = (type, data) => { events.push({ type, data, seq: events.length, time: events.length + 100 }) }
   const inbox = {
     nextTurn: [], nextStep: [],
     remove(itemId) {
       assert.equal(instance.held, true)
+      const startStep = inbox.nextStep.findIndex(item => item.id === itemId)
+      const startTurn = inbox.nextTurn.findIndex(item => item.id === itemId)
+      if (startStep === -1 && startTurn === -1) return false
       operations.push(['remove', itemId])
-      inbox.nextTurn = inbox.nextTurn.filter(item => item.id !== itemId)
-      inbox.nextStep = inbox.nextStep.filter(item => item.id !== itemId)
-      append('agent/inbox/spliced', { inserted: [] })
+      const start = startStep !== -1 ? startStep : startTurn
+      const target = startStep !== -1 ? 'next-step' : 'next-turn'
+      ;(startStep !== -1 ? inbox.nextStep : inbox.nextTurn).splice(start, 1)
+      append('agent/inbox/spliced', { target, start, removedCount: 1, inserted: [], outcome: 'canceled' })
+      return true
     },
   }
   const instance = {
     id, status: 'idle', inbox, operations, events, append, held: false,
-    session: { id, header: { origin: 'user' }, inheritedEventCount: 0, get seq() { return events.length } },
+    session: { id, header: { origin: 'user' }, inheritedEventCount: 0, snapshotEvents: () => [...events], get seq() { return events.length } },
     model: { select(value) { assert.equal(instance.held, true); operations.push(['select', value]); append('model/selection', value) } },
     inject(message) {
       assert.equal(instance.held, true)
       operations.push(['inject', message])
+      const start = inbox.nextStep.length
       inbox.nextStep.push(message)
-      append('agent/inbox/spliced', { inserted: [message] })
+      append('agent/inbox/spliced', { target: 'next-step', start, inserted: [message] })
     },
     followup(message) {
       assert.equal(instance.held, true)
       operations.push(['send', message])
+      const start = inbox.nextTurn.length
       inbox.nextTurn.push(message)
-      append('agent/inbox/spliced', { inserted: [message] })
+      append('agent/inbox/spliced', { target: 'next-turn', start, inserted: [message] })
     },
     runMaintenance(task) {
       if (instance.status !== 'idle' || instance.held) throw new Error('maintenance fence is occupied')
@@ -333,6 +342,7 @@ test('two source observations are read-only and merge context is enqueued before
   assert.deepEqual(ops(target), ['select', 'inject', 'send'])
   const context = target.operations[1][1]
   assert.equal(context.source.kind, 'synapse-merge')
+  assert.deepEqual(mergeSourcesFromEvent(JSON.parse(JSON.stringify(target.events[1])), 'target'), merge.request.mergeSources)
   assert.match(context.content[0].text, /answer source-a[\s\S]*answer source-b/)
   assert.equal(target.operations[2][1].content[0].text, draft.text)
   assert.deepEqual(sourceA.operations, [])
@@ -355,6 +365,119 @@ test('refuses a forged self-link, invalid anchor, or used merge target before se
   target.append('turn/start', { turn: 1 })
   assert.equal(code(await run([{ sessionId: 'source', atSeq: 1 }, { sessionId: 'source', atSeq: 2 }])), 'synapse/merge-not-ready')
   assert.deepEqual(ops(target), [])
+})
+
+function addTurn(source, question = `question ${source.id}`, answer = `answer ${source.id}`) {
+  source.append('user/message', { id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: question }] })
+  source.events.at(-1).surfaceOp = 'append'
+  source.append('assistant/message', { message: { id: randomUUID(), role: 'assistant', content: [{ type: 'text', text: answer }] } })
+  source.events.at(-1).surfaceOp = 'append'
+  return { sessionId: source.id, atSeq: source.events.at(-1).seq }
+}
+
+function interruptionFixture(target, sourceA, sourceB) {
+  let fail = true
+  const followup = target.followup
+  target.followup = message => {
+    if (fail) { fail = false; throw new Error('interrupted after durable injection') }
+    return followup(message)
+  }
+  return host({ agents: [target, sourceA, sourceB] })
+}
+
+test('failed admission rolls back only this recall and a retry can reinsert it', async () => {
+  const target = agent('target')
+  const sourceA = agent('source-a')
+  const sourceB = agent('source-b')
+  const pair = [addTurn(sourceA), addTurn(sourceB)]
+  const unrelated = { id: 'unrelated', role: 'user', source: { kind: 'runtime' } }
+  target.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [unrelated] })
+  target.inbox.nextStep.push(unrelated)
+  const fixture = interruptionFixture(target, sourceA, sourceB)
+  const run = () => fixture.call(route, { request: { ...draft, mergeSources: pair } })
+  assert.equal(code(await run()), 'gateway/internal')
+  assert.deepEqual(ops(target), ['inject', 'remove'])
+  assert.deepEqual(target.inbox.nextStep, [unrelated])
+  assert.deepEqual(await run(), { ok: true, value: { accepted: true } })
+  assert.deepEqual(ops(target), ['inject', 'remove', 'inject', 'send'])
+  assert.equal(target.inbox.nextStep.length, 2)
+})
+
+test('a followup error after durable admission does not remove the accepted recollection', async () => {
+  const target = agent('target')
+  const sourceA = agent('source-a')
+  const sourceB = agent('source-b')
+  const pair = [addTurn(sourceA), addTurn(sourceB)]
+  const followup = target.followup
+  target.followup = message => { followup(message); throw new Error('after commit') }
+  const fixture = host({ agents: [target, sourceA, sourceB] })
+  assert.deepEqual(await fixture.call(route, { request: { ...draft, mergeSources: pair } }), { ok: true, value: { accepted: true, alreadySent: true } })
+  assert.deepEqual(ops(target), ['inject', 'send'])
+  assert.equal(target.inbox.nextStep.length, 1)
+})
+
+test('interrupted merge retry validates the saved pair and reuses the persisted injection without rereading sources', async () => {
+  const target = agent('target')
+  const sourceA = agent('source-a')
+  const sourceB = agent('source-b')
+  const pair = [addTurn(sourceA), addTurn(sourceB)]
+  const newer = addTurn(sourceB, 'future question', 'future answer')
+  // Simulate a process interruption between native writes, before compensation.
+  const saved = mergeContextMessage(draft.requestId, 'persisted original', target.id, pair)
+  target.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [saved] })
+  target.inbox.nextStep.push(saved)
+  const fixture = host({ agents: [target, sourceA, sourceB] })
+  const run = mergeSources => fixture.call(route, { request: { ...draft, mergeSources } })
+  assert.equal(code(await run([pair[0], newer])), 'synapse/merge-not-ready')
+  fixture.live.delete(sourceA.id)
+  fixture.live.delete(sourceB.id)
+  assert.deepEqual(await run(pair), { ok: true, value: { accepted: true } })
+  assert.deepEqual(ops(target), ['send'])
+  assert.deepEqual(target.inbox.nextStep, [saved])
+  assert.deepEqual(await run(pair), { ok: true, value: { accepted: true, alreadySent: true } })
+})
+
+test('a beta interrupted injection can retry unchanged but never claims invented provenance', async () => {
+  const target = agent('target')
+  const digest = createHash('sha256').update(`dsh-synapse:merge:${draft.requestId}`).digest('hex')
+  const id = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`
+  const saved = { id, role: 'user', source: { kind: 'synapse-merge', form: 'recall' }, content: [{ type: 'text', text: 'original beta context' }] }
+  target.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [saved] })
+  target.inbox.nextStep.push(saved)
+  const fixture = host({ agents: [target] })
+  const mergeSources = [{ sessionId: 'unreadable-a', atSeq: 1 }, { sessionId: 'unreadable-b', atSeq: 1 }]
+  assert.deepEqual(await fixture.call(route, { request: { ...draft, mergeSources } }), { ok: true, value: { accepted: true } })
+  assert.equal(mergeSourcesFromEvent(target.events[0], 'target'), null)
+  assert.deepEqual(ops(target), ['send'])
+})
+
+test('recursive sources respect Host archive/subagent policy and report missing dependencies without leaking paths', async () => {
+  const target = agent('target')
+  const linked = agent('linked')
+  const usable = agent('usable')
+  const dependency = agent('dependency')
+  const leaf = addTurn(usable)
+  const priorPair = [addTurn(dependency), leaf]
+  const message = mergeContextMessage('draft-linked', 'opaque old wrapper', linked.id, priorPair)
+  linked.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] })
+  linked.append('user/message', message)
+  linked.events.at(-1).surfaceOp = 'append'
+  const mergeSources = [addTurn(linked), leaf]
+  for (const [fixture, expected] of [
+    [host({ agents: [target, linked, usable, dependency], archived: [dependency.id] }), 'session/archived'],
+    [host({ agents: [target, linked, usable, dependency] }), 'session/agent-busy'],
+    [host({ agents: [target, linked, usable], observe(id, _options, live) {
+      if (id === dependency.id) throw new Error('unreadable C:\\private\\profile')
+      return leaseFor(live.get(id))
+    } }), 'synapse/merge-not-ready'],
+  ]) {
+    dependency.session.header.origin = 'subagent'
+    const result = await fixture.call(route, { request: { ...draft, mergeSources } })
+    assert.equal(code(result), expected)
+    assert.doesNotMatch(result.error.message, /private|profile/)
+    assert.deepEqual(fixture.logs, [])
+    assert.deepEqual(target.operations, [])
+  }
 })
 
 test('hides unexpected Host errors from the caller', async () => {

@@ -19,8 +19,19 @@ async function loadConversationCards() {
   vm.createContext(context)
   const face = source.slice(source.indexOf('function conversationCard('), source.indexOf('function draftModelValue('))
   vm.runInContext(`${cacheSource}\n${source.slice(start, end)}\n${face};globalThis.conversationCards = conversationCards;globalThis.conversationGraphView = conversationGraphView;globalThis.initialCanvasCamera = initialCanvasCamera`, context)
-  return { conversationCards: context.globalThis.conversationCards, conversationGraphView: context.globalThis.conversationGraphView, initialCanvasCamera: context.globalThis.initialCanvasCamera, conversationCard: context.conversationCard, state: context.state }
+  return { conversationCards: context.globalThis.conversationCards, conversationGraphView: context.globalThis.conversationGraphView, initialCanvasCamera: context.globalThis.initialCanvasCamera, conversationCard: context.conversationCard, connectorPath: context.connectorPath, state: context.state }
 }
+
+test('a lower merge link crosses the row gap rather than a following card on the source row', async () => {
+  const { connectorPath } = await loadConversationCards()
+  const from = { x: 86, y: 82 }
+  const merge = { x: from.x + TURN_PITCH * 2, y: from.y + CARD_HEIGHT + CARD_GAP_Y }
+  const path = connectorPath(from, merge, -12)
+  const bottom = from.y + CARD_HEIGHT
+  const through = bottom + CARD_GAP_Y / 2
+  assert.match(path, new RegExp(`^M \\d+ ${bottom} C.*L \\d+ ${through} C`))
+  assert.ok(!connectorPath(from, merge).includes(' L '), 'regular follow-up connectors are unchanged')
+})
 
 test('projects each user question in one DSH session as a connected canvas card', async () => {
   const { conversationCards } = await loadConversationCards()
@@ -246,6 +257,59 @@ function assertNoCardOverlaps(cards) {
   }
 }
 
+test('lays out exact pairwise diamond and chained merges after their sources without displacing ordinary lanes', async () => {
+  const { conversationCards, conversationCard, state } = await loadConversationCards()
+  const withAnswers = (id, seqs, parentId, seedLength) => {
+    const thread = layoutThread(id, seqs, parentId, seedLength)
+    thread.messages = thread.messages.flatMap(row => [row, { kind: 'assistant', text: `${id} answer`, sourceSeq: row.sourceSeq + 1 }])
+    return thread
+  }
+  const src = (sessionId, atSeq) => ({ sessionId, atSeq })
+  const base = [withAnswers('root', [1, 5, 9, 13]), withAnswers('left', [8, 12], 'root', 8),
+    withAnswers('right', [8, 12], 'root', 8), withAnswers('unrelated', [1, 5, 9, 13])]
+  base[0].messages.splice(2, 0, { kind: 'assistant', text: 'later answer on the same turn', sourceSeq: 3 })
+  const first = { ...withAnswers('merge-a', [2, 6]), mergeSources: [src('root', 2), src('left', 13)], createdAt: '2026-01-01' }
+  const second = { ...withAnswers('merge-b', [2]), mergeSources: [src('root', 2), src('right', 13)], createdAt: '2026-01-02' }
+  const joined = { ...withAnswers('merge-final', [2]), mergeSources: [src('merge-a', 7), src('merge-b', 3)], createdAt: '2026-01-03' }
+  const pin = { x: 2050, y: 640 }
+  state.cardPositions.set('left:turn:12', pin)
+  const before = cardCoordinates(conversationCards(base))
+  const cards = conversationCards([joined, ...base, second, first])
+  const all = cardCoordinates(cards)
+  const head = id => cards.find(card => card.dshThreadId === id && card.turnIndex === 0)
+  for (const [id, position] of Object.entries(before)) assert.deepEqual(all[id], position)
+  assert.deepEqual(all['left:turn:12'], pin)
+  for (const [target, sources] of [[first, ['root:turn:1', 'left:turn:12']], [second, ['root:turn:1', 'right:turn:12']], [joined, ['merge-a:turn:6', 'merge-b:turn:2']]]) {
+    const card = head(target.id)
+    assert.deepEqual(Array.from(card.merge.sourceIds), sources)
+    assert.equal(card.parentId, null)
+    assert.equal(card.position.x, Math.max(...sources.map(id => all[id].x)) + TURN_PITCH)
+    assert.match(conversationCard(card, { childCounts: new Map() }, true), /merge-card[^>]*>.*card-merge-badge[^>]*>合并会话/s)
+  }
+  assertNoCardOverlaps(cards)
+  assert.deepEqual(cardCoordinates(conversationCards([...base, first, second, joined])), all)
+})
+
+test('keeps a same-session pair draft off the follow-up row and replaces it at exactly the preview position', async () => {
+  const { conversationCards, state } = await loadConversationCards()
+  const turns = (id, seqs) => {
+    const thread = layoutThread(id, seqs)
+    thread.messages = thread.messages.flatMap(row => [row, { kind: 'assistant', text: 'answer', sourceSeq: row.sourceSeq + 1 }])
+    return thread
+  }
+  const threads = [turns('source', [1, 5, 9, 13]), turns('other', [1, 5, 9, 13])]
+  const draft = { kind: 'merge', anchors: ['source:turn:1', 'source:turn:9'] }
+  state.cardPositions.set('other:turn:13', { x: 1181, y: 400 })
+  const before = cardCoordinates(conversationCards(threads, draft))
+  assert.equal(draft.mergePosition.x, before['source:turn:9'].x + TURN_PITCH)
+  assert.ok(draft.mergePosition.y >= before['source:turn:1'].y + CARD_HEIGHT + CARD_GAP_Y)
+  const merge = { ...turns('merged', [2]), mergeSources: [{ sessionId: 'source', atSeq: 2 }, { sessionId: 'source', atSeq: 10 }] }
+  const after = cardCoordinates(conversationCards([...threads, merge]))
+  assert.deepEqual({ ...draft.mergePosition }, after['merged:turn:2'])
+  delete after['merged:turn:2']
+  assert.deepEqual(after, before)
+})
+
 test('keeps same-turn siblings and their nested branch in nearby, distinct lanes across recreated graphs', async () => {
   const threads = [
     layoutThread('main', [1, 5, 9, 13]),
@@ -329,7 +393,7 @@ test('a branch draft reserves the same lane as the committed card and leaves no 
     layoutThread('separate', [1, 5, 9]),
   ]
   const before = cardCoordinates(conversationCards(threads))
-  const draft = { parentId: 'main', atSeq: 6 }
+  const draft = { kind: 'branch', parentId: 'main', atSeq: 6 }
   const preview = conversationCards(threads, draft)
   assert.equal(draft.branchPreview?.anchorId, 'main:turn:5')
   assert.equal(preview.length, Object.keys(before).length)

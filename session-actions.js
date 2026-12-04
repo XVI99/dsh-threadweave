@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { ForkPreparationError, prepareFork } from './fork-preparation.js'
-import { buildMergeText, mergeContextMessage, MergeContextError, MERGE_SOURCE } from './merge-context.js'
+import { buildMergeText, isMergeContextMessage, isMergeSourcePair, mergeContextMessage, MergeContextError, MERGE_SOURCE, savedMergeContext } from './merge-context.js'
 
 const ACTION_PATH = '/api/synapse/sendDraft'
 const SEND_DRAFT = 'synapse/sendDraft'
@@ -25,11 +25,7 @@ const userInput = message => message?.source?.kind === 'user' || message?.source
 const accepted = Object.freeze({ accepted: true, alreadySent: true })
 
 function parseMergeSources(sources, targetId) {
-  const exactSource = source => record(source) && Object.keys(source).length === 2
-    && identifier(source.sessionId) && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(source.sessionId)
-    && source.sessionId !== targetId && Number.isSafeInteger(source.atSeq) && source.atSeq >= 0
-  if (!Array.isArray(sources) || sources.length !== 2 || !sources.every(exactSource)
-    || (sources[0].sessionId === sources[1].sessionId && sources[0].atSeq === sources[1].atSeq)) {
+  if (!isMergeSourcePair(sources, targetId)) {
     throw new MergeContextError('需要两张不同的来源卡片以及一个独立的目标会话，未发送。')
   }
   return sources
@@ -171,14 +167,29 @@ function newTextMessage({ text, requestId, clientTimeZone }) {
   })
 }
 
-async function readMergeSources(ctx, sources, signal) {
-  const [a, b] = sources
-  const read = (source, next) => observe(ctx, source.sessionId, signal, observed => next({ events: observed.events, atSeq: source.atSeq }))
-  if (a.sessionId === b.sessionId) return read(a, first => buildMergeText([first, { events: first.events, atSeq: b.atSeq }]))
-  // Build the text inside the inner observation. The two immutable event
-  // snapshot arrays remain safe to consume after their read leases release.
-  const first = await read(a, value => value)
-  return read(b, second => buildMergeText([first, second]))
+function readMergeSources(ctx, sources, signal) {
+  return buildMergeText(sources, async sessionId => {
+    checkArchived(ctx, sessionId)
+    try {
+      // rc.5 observations expose one immutable, contiguous log cut. The array
+      // remains safe after releasing the lease, and the builder reads no later
+      // than the card's exact inclusive native assistant event seq.
+      return await observe(ctx, sessionId, signal, observed => ({
+        header: observed.header, events: observed.events, inheritedEventCount: observed.inheritedEventCount,
+      }))
+    } catch (error) {
+      if (error instanceof ActionError || signal.aborted) throw error
+      // Native storage errors can contain local log paths and backend data.
+      throw new MergeContextError(`无法读取关联来源 ${sessionId} 的已保存记录，未发送。`)
+    }
+  })
+}
+
+function assertMergeTargetBlank(source) {
+  if (source.inheritedEventCount !== 0 || source.header.isSeeded === true || source.header.parentSession != null
+    || source.events.some(event => event.type === 'turn/start' || (event.type === 'user/message' && userInput(event.data)))) {
+    throw new MergeContextError('关联记录只能发送到为这次操作创建的空白会话，未发送。')
+  }
 }
 
 async function sendDraft(ctx, request, signal) {
@@ -186,9 +197,17 @@ async function sendDraft(ctx, request, signal) {
   checkArchived(ctx, sessionId)
   let linkedContext
   if (mergeSources !== undefined) {
-    const sent = await observe(ctx, sessionId, signal, source => hasReceipt(source.events, source.inheritedEventCount, requestId))
-    if (sent) return accepted
-    linkedContext = mergeContextMessage(requestId, await readMergeSources(ctx, mergeSources, signal))
+    const previous = await observe(ctx, sessionId, signal, source => {
+      if (hasReceipt(source.events, source.inheritedEventCount, requestId)) return accepted
+      assertMergeTargetBlank(source)
+      return savedMergeContext(source.events, sessionId, requestId, mergeSources)
+    })
+    if (previous === accepted) return accepted
+    // If a previous attempt durably injected but never sent the new prompt,
+    // reuse that same context. Do not change the pair or require rereading it.
+    if (previous === undefined) {
+      linkedContext = mergeContextMessage(requestId, await readMergeSources(ctx, mergeSources, signal), sessionId, mergeSources)
+    }
   }
   if (selected !== undefined) {
     try { await validateModel(ctx, selected, signal) }
@@ -213,10 +232,20 @@ async function sendDraft(ctx, request, signal) {
     if (hasReceipt(events, inheritedCount, requestId)) return accepted
     if (readOnly || agent.status !== 'idle' || events.length !== agent.session.seq) throw busy(sessionId)
     const message = newTextMessage(request)
-    if (linkedContext !== undefined && (inheritedCount !== 0 || source.header.parentSession != null
-      || events.some(event => event.type === 'turn/start' || (event.type === 'user/message' && userInput(event.data)))
-      || agent.inbox.nextStep.some(item => item.source?.kind === MERGE_SOURCE && item.id !== linkedContext.id))) {
-      throw new MergeContextError('关联记录只能发送到为这次操作创建的空白会话，未发送。')
+    let contextToInject
+    let mergeContextId
+    if (mergeSources !== undefined) {
+      assertMergeTargetBlank(source)
+      const saved = savedMergeContext(events, sessionId, requestId, mergeSources)
+      if (agent.inbox.nextStep.some(item => (item.source?.kind === MERGE_SOURCE || isMergeContextMessage(item)) && item.id !== saved?.id)) {
+        throw new MergeContextError('目标会话已有不同的关联记录，未发送。')
+      }
+      if (saved !== undefined) {
+        if (!agent.inbox.nextStep.some(item => item.id === saved.id)) throw new MergeContextError('已保存的关联上下文不再待处理，请创建新的目标会话。')
+      } else if (linkedContext === undefined) {
+        throw new MergeContextError('无法重新确认已保存的关联记录，未发送。')
+      } else contextToInject = linkedContext
+      mergeContextId = (saved ?? contextToInject).id
     }
     if (fork) prepareFork(agent, events)
     checkLive(ctx, agent, sessionId, fencedSignal)
@@ -226,8 +255,18 @@ async function sendDraft(ctx, request, signal) {
     if (selected !== undefined) agent.model.select(selected)
     checkLive(ctx, agent, sessionId, fencedSignal)
     if (agent.status !== 'idle' || hasPending(agent)) throw busy(sessionId)
-    if (linkedContext !== undefined && !agent.inbox.nextStep.some(item => item.id === linkedContext.id)) agent.inject(linkedContext)
-    agent.followup(message)
+    try {
+      if (contextToInject !== undefined) agent.inject(contextToInject)
+      agent.followup(message)
+    } catch (error) {
+      if (mergeContextId !== undefined) {
+        // Followup can throw after durable admission. Never remove context
+        // that belongs to an accepted prompt, or any other pending input.
+        if (hasReceipt(agent.session.snapshotEvents(), inheritedCount, requestId)) return accepted
+        agent.inbox.remove(mergeContextId)
+      }
+      throw error
+    }
     return { accepted: true, ...(selected === undefined ? {} : { selected }) }
   })
   try {

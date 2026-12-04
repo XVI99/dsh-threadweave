@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import packageMetadata from './package.json' with { type: 'json' }
 import { BODY_LIMITS, LogLimitError, SessionLogReader, bodiesFromEvents, bodyPage, bodySelection, previewBody, registerSessionTranscript } from './session-bodies.js'
 import { registerSessionActions } from './session-actions.js'
+import { mergeSourcesFromAppliedEvent } from './merge-context.js'
 export { SessionLogReader, bodiesFromEvents, decodeSessionLog } from './session-bodies.js'
 
 export const name = 'threadweave'
@@ -180,7 +181,8 @@ export class WorkspaceStore {
       for (const workspace of this.state.workspaces) {
         if (workspace.kind !== 'dsh') continue
         if (blankIds.size === 0 && removedIds.size === 0) continue
-        const threads = workspace.threads.filter(thread => !blankIds.has(thread.dshSessionId) && !removedIds.has(thread.dshSessionId))
+        const threads = workspace.threads.filter(thread => !removedIds.has(thread.dshSessionId)
+          && (!blankIds.has(thread.dshSessionId) || Array.isArray(thread.mergeSources)))
         if (threads.length === workspace.threads.length) continue
         workspace.threads = threads
         workspace.updatedAt = new Date().toISOString()
@@ -280,7 +282,7 @@ export class WorkspaceStore {
       } else {
         const seqs = new Set(thread.messages.map(message => message.sourceSeq))
         for (const event of events) {
-          if (event.seq >= replayFrom && isProjectionEvent(event)) changed = this.projectEventInto(workspace, thread, event, seqs) || changed
+          if (event.seq >= replayFrom && isProjectionEvent(event, thread.dshSessionId)) changed = this.projectEventInto(workspace, thread, event, seqs) || changed
         }
       }
       return { changed, value: changed && returnThread ? structuredClone(thread) : null }
@@ -332,7 +334,7 @@ export class WorkspaceStore {
         const id = toolCallId(event)
         if (id !== '') callIds.add(id)
       }
-      if (!isProjectionEvent(event)) return
+      if (!isProjectionEvent(event, thread.dshSessionId)) return
       const previousLength = draft.messages.length
       this.projectEventInto(draftWorkspace, draft, event, seqs)
       if (draft.messages.length > previousLength) {
@@ -363,7 +365,7 @@ export class WorkspaceStore {
       const messages = ordered.map(entry => entry.message)
       const pendingProcess = [...draft.pendingProcess, ...(thread.pendingProcess ?? []).filter(entry => !callIds.has(String(entry.callId ?? '')))]
       const complete = [...oldBySeq.keys()].every(seq => seen.has(seq))
-      const changed = complete || messages.length !== thread.messages.length
+      const changed = complete || draft.mergeSources !== thread.mergeSources || messages.length !== thread.messages.length
         || messages.some((message, index) => !sameProjection(message, thread.messages[index]))
         || !sameProcess(pendingProcess, thread.pendingProcess ?? [])
       if (!changed) return false
@@ -372,6 +374,7 @@ export class WorkspaceStore {
       catch (error) { if (error.code !== 'EEXIST') throw error }
       thread.messages = messages
       thread.pendingProcess = pendingProcess
+      if (draft.mergeSources !== undefined) thread.mergeSources = draft.mergeSources
       if (complete) thread.projectionVersion = PROJECTION_VERSION
       thread.updatedAt = new Date().toISOString()
       workspace.updatedAt = thread.updatedAt
@@ -387,14 +390,15 @@ export class WorkspaceStore {
 
   /** No-op batches return null, without cloning the thread or scheduling a save. */
   async projectEvents(session, events, workspaceTitle = 'DSH 任务', { returnThread = true } = {}) {
-    const relevant = events.filter(isProjectionEvent)
+    const relevant = events.filter(event => isProjectionEvent(event, session.id))
     if (relevant.length === 0) return null
     return this.mutate(() => {
       if (this.state.hiddenSessionIds.includes(session.id)) return { changed: false, value: null }
       let workspace = this.state.workspaces.find(item => item.kind === 'dsh' && item.cwd === sessionCwd(session))
       const existing = workspace?.threads.find(thread => thread.dshSessionId === session.id)
-      // An empty/injected message must not manufacture a new canvas node.
-      if (existing === undefined && !relevant.some(event => event.type === 'session/title' || event.type === 'tool/call' || event.type === 'tool/result' || projectableEvent(event) !== null)) return { changed: false, value: null }
+      // An applied merge can precede its real question in the event feed.
+      if (existing === undefined && !relevant.some(event => event.type === 'session/title' || event.type === 'tool/call' || event.type === 'tool/result'
+        || mergeSourcesFromAppliedEvent(event, session.id) !== null || projectableEvent(event) !== null)) return { changed: false, value: null }
       workspace ??= this.dshWorkspace(sessionCwd(session), workspaceTitle)
       const result = this.dshThread(workspace, session)
       const { thread } = result
@@ -658,6 +662,13 @@ export class WorkspaceStore {
   }
 
   projectEventInto(workspace, thread, event, seqs = null) {
+    if (event.type === 'user/message' && thread.mergeSources === undefined) {
+      const sources = mergeSourcesFromAppliedEvent(event, thread.dshSessionId)
+      if (sources !== null) {
+        thread.mergeSources = sources
+        return true
+      }
+    }
     if (event.type === 'session/title' && typeof event.data?.title === 'string') {
       const title = event.data.title.slice(0, MAX_TITLE_LENGTH)
       if (thread.title === title && thread.dshSessionTitle === title) return false
@@ -954,10 +965,10 @@ function toolCallId(event) {
 }
 
 /** Cheap intake filter; error kinds stay aligned with the body projection. */
-function isProjectionEvent(event) {
+function isProjectionEvent(event, sessionId) {
   if (event?.type === 'session/title') return typeof event.data?.title === 'string'
   if (event?.type === 'tool/call' || event?.type === 'tool/result') return toolCallId(event) !== ''
-  if (event?.type === 'user/message' && isInjectedUserSource(event.data?.source)) return false
+  if (event?.type === 'user/message' && isInjectedUserSource(event.data?.source)) return mergeSourcesFromAppliedEvent(event, sessionId) !== null
   return eventKind(event) !== null
 }
 
@@ -1181,7 +1192,7 @@ export function apply(ctx, config) {
   const projectionQueue = []
   let projectionScheduled = false
   const enqueueProjection = (session, event) => {
-    if (!isProjectionEvent(event)) return
+    if (!isProjectionEvent(event, session.id)) return
     projectionQueue.push({ session, event })
     if (projectionScheduled) return
     projectionScheduled = true

@@ -45,10 +45,11 @@ function harness() {
   const child = { id: 'child-thread', dshSessionId: 'child-session', parentId: parent.id }
   const cards = [{ id: 'a:turn:1', dshThreadId: parent.id, position: { x: 20, y: 50 } }]
   const stored = new Map()
-  const state = { draft: null, inspectorCardId: null, inspectorOpening: false,
+  const state = { draft: null, focusedThreadId: null, canvasFocusRevision: 0, inspectorCardId: null, inspectorOpening: false,
     workspace: { id: 'dsh:workspace-a', threads: [parent] }, currentDsh: { cwd: '/original' }, selectedDshWorkspaceId: 'workspace-a', pendingReplies: new Map(), pendingRpc: new Map(), quickPhrases: [] }
   let requestCounter = 0
   let catalogPatchCount = 0
+  let automaticCenters = 0
   let html = ''
   const context = vm.createContext({
     Element, HTMLElement, HTMLSelectElement, HTMLInputElement,
@@ -56,7 +57,7 @@ function harness() {
     canvasGraphCache: { allById: new Map(), allCards: cards, hiddenIds: new Set() },
     localStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) },
     document: { querySelector: () => null },
-    queueActiveCardFocus() {}, focusActiveCard() {},
+    queueActiveCardFocus() { automaticCenters++ }, focusActiveCard() {},
     suppressCanvasClick: false, canvasTool: 'select', spacePan: false,
     window: {
       addEventListener: (type, listener) => hostListeners.set(type, listener),
@@ -85,6 +86,7 @@ function harness() {
     snippet('function post(', 'function messagesFromEvents('),
     snippet('function openNewSession(', 'async function archiveThread('),
     snippet('function focusDraftInput(', 'function threadsById('),
+    snippet('function mergePresentation(', 'function layoutConversationGraph('),
     snippet('function draftModelValue(', 'function insertQuickPhrase('),
     snippet('function draftPlacement(', 'function selectionFollowupButton('),
     snippet('let inspectorCloseTimer =', 'function applyCanvasTransform('),
@@ -95,6 +97,7 @@ function harness() {
     context, state, parent, child, posts, apiCalls, anchorCalls, histories, stored, cards,
     get html() { return html },
     get catalogPatchCount() { return catalogPatchCount },
+    get automaticCenters() { return automaticCenters },
     take(type, payload) {
       const request = posts.shift()
       assert.ok(request, `expected ${type} RPC`)
@@ -368,6 +371,8 @@ test('late catalog results do not affect a replacement draft, and catalog failur
 test('selects two cards, creates a standalone merge draft, and remembers both links only after acceptance', async () => {
   const h = harness()
   const second = { id: 'second-thread', dshSessionId: 'second-session' }
+  const camera = h.state.canvasCamera = { x: -620, y: 193 }
+  h.state.zoom = .8
   h.state.workspace.threads.push(second)
   const [a] = h.cards
   a.answer = { sourceSeq: 24 }
@@ -398,17 +403,26 @@ test('selects two cards, creates a standalone merge draft, and remembers both li
   await h.reply('synapse:message-sent', request)
   await task
   assert.equal(h.state.draft, null)
+  assert.equal(h.automaticCenters, 0)
+  assert.equal(h.state.canvasCamera, camera)
+  assert.equal(h.state.zoom, .8)
+  assert.match(h.html, /left:390px;top:235px.*正在同步合并会话/s)
+  assert.doesNotMatch(h.html, /textarea/)
   assert.deepEqual(JSON.parse(h.stored.get('dsh-synapse:merge-links:v1')), [['merged', { anchors: [a.id, b.id], position: { x: 390, y: 235 } }]])
   assert.deepEqual(h.state.workspace.threads.map(thread => thread.id), [h.parent.id, second.id])
 
-  const mergedThread = { id: 'merged-thread', dshSessionId: 'merged' }
-  const mergedCard = { id: 'merged-thread:turn:1', dshThreadId: mergedThread.id, position: { x: 390, y: 235 } }
+  const mergedThread = { id: 'merged-thread', dshSessionId: 'merged', mergeSources: sources }
+  const mergedCard = { id: 'merged-thread:turn:1', dshThreadId: mergedThread.id, dshSessionId: 'merged', position: { x: 390, y: 235 } }
   h.state.workspace.threads.push(mergedThread)
+  h.cards.push(mergedCard)
   byId.set(mergedCard.id, mergedCard)
+  h.context.render()
+  assert.doesNotMatch(h.html, /正在同步合并会话/)
   assert.match(h.context.mergeCardActions(mergedCard), /断开连线/)
   h.context.unlinkMergeCard(mergedCard.id)
   assert.doesNotMatch(h.context.mergeCardActions(mergedCard), /断开连线/)
-  assert.deepEqual(JSON.parse(h.stored.get('dsh-synapse:merge-links:v1')), [['merged', { anchors: [], position: { x: 390, y: 235 } }]])
+  assert.deepEqual(JSON.parse(h.stored.get('dsh-synapse:merge-links:v1')), [['merged', { anchors: [a.id, b.id], position: { x: 390, y: 235 }, detached: true }]])
+  assert.deepEqual(mergedThread.mergeSources, sources)
   assert.deepEqual(h.state.workspace.threads.map(thread => thread.id), [h.parent.id, second.id, mergedThread.id])
   assert.deepEqual(h.posts, [])
 })

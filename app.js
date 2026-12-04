@@ -647,7 +647,16 @@ async function archiveThread(thread) {
 function focusDraftInput() {
   const input = document.querySelector('[data-draft] textarea')
   if (!(input instanceof HTMLTextAreaElement)) return
-  input.focus({ preventScroll: input.closest('.inspector-draft') !== null })
+  const merging = state.draft?.kind === 'merge'
+  if (merging) {
+    const viewport = input.closest('.canvas-viewport')?.getBoundingClientRect()
+    const bounds = input.getBoundingClientRect()
+    // The draft may be offscreen on a busy map. Leave keyboard focus on the
+    // viewport until the user pans there or chooses to locate the draft.
+    if (!viewport || bounds.right <= viewport.left || bounds.left >= viewport.right
+      || bounds.bottom <= viewport.top || bounds.top >= viewport.bottom) return
+  }
+  input.focus({ preventScroll: merging || input.closest('.inspector-draft') !== null })
   input.setSelectionRange(input.value.length, input.value.length)
 }
 
@@ -690,6 +699,7 @@ const mergeLinks = (() => {
   } catch { return new Map() }
 })()
 let mergeFirst = null
+let acceptedMergePreview = null
 
 function mergeThreadForCard(card) {
   const cached = canvasGraphCache?.workspace === state.workspace ? canvasGraphCache?.threadById?.get(card.dshThreadId) : undefined
@@ -708,8 +718,8 @@ function mergePickPrompt() {
 }
 
 function mergeCardActions(card) {
-  const linked = validMergeAnchors(mergeLinks.get(mergeThreadForCard(card)?.dshSessionId)?.anchors)
-  const unlink = linked ? `<button type="button" data-action="unlink-merge-card" data-card="${escapeHtml(card.id)}" title="只移除地图连线，保留原会话和新会话">断开连线</button>` : ''
+  const merge = mergePresentation(mergeThreadForCard(card))
+  const unlink = merge && !merge.detached ? `<button type="button" data-action="unlink-merge-card" data-card="${escapeHtml(card.id)}" title="只移除地图连线，保留原会话和新会话">断开连线</button>` : ''
   if (mergeCardSource(card) === null) return unlink
   const choosing = mergeFirst !== null && mergeFirst.workspaceId === state.workspace?.id
   return `<button type="button" data-action="pick-merge-card" data-card="${escapeHtml(card.id)}" ${state.draft === null ? '' : 'disabled'}>${choosing && mergeFirst.cardId === card.id ? '取消选择' : choosing ? '关联这张卡' : '关联另一张卡'}</button>${unlink}`
@@ -752,7 +762,12 @@ function openCardMergeDraft(firstId, secondId, savedFirstSource) {
     return false
   }
   mergeFirst = null
-  setCanvasFocus(null)
+  if (!setCanvasFocus(null)) {
+    // Invalidate any centering already queued by earlier navigation.
+    state.canvasFocusRevision++
+    state.canvasNeedsCenter = false
+  }
+  state.selectedCardId = null
   state.inspectorCardId = null
   state.inspectorOpening = false
   state.quickPhraseEditorOpen = false
@@ -762,7 +777,7 @@ function openCardMergeDraft(firstId, secondId, savedFirstSource) {
     mergeSources: [firstSource, source], workspaceId: state.selectedDshWorkspaceId, cwd: state.currentDsh?.cwd ?? state.workspace.cwd }
   draft.mergePosition = draftPlacement(canvasGraphCache.allCards)?.position
   render()
-  queueActiveCardFocus()
+  document.querySelector('.canvas-viewport')?.focus({ preventScroll: true })
   window.setTimeout(focusDraftInput, 0)
   void loadDraftModels(draft, null)
   return true
@@ -783,12 +798,14 @@ function persistMergeLinks() {
 function unlinkMergeCard(cardId) {
   const card = canvasGraphCache?.allById.get(cardId)
   if (card === undefined) return
-  const sessionId = mergeThreadForCard(card)?.dshSessionId
-  const link = mergeLinks.get(sessionId)
-  if (!validMergeAnchors(link?.anchors)) return
-  // Keep the child in place. This removes only visual links: the new DSH
-  // conversation has already received its own copy of the written context.
-  mergeLinks.set(sessionId, { position: link.position, anchors: [] })
+  const thread = mergeThreadForCard(card)
+  const merge = mergePresentation(thread)
+  if (!merge || merge.detached) return
+  // Keep the provenance and resulting layout. This browser preference only
+  // removes the visual links, including when restored from the Host later.
+  const sessionId = thread.dshSessionId
+  const link = mergeLinks.get(sessionId) ?? { anchors: [], position: (canvasGraphCache.allById.get(canvasGraphCache.mergeHeads?.get(thread.id)) ?? card).position }
+  mergeLinks.set(sessionId, { ...link, detached: true })
   persistMergeLinks()
   invalidateCanvasGraph()
   render()
@@ -903,6 +920,14 @@ async function submitDraft() {
     })
     if (merging) {
       rememberMergeLinks(sessionId, draft.anchors, draft.mergePosition)
+      const preview = acceptedMergePreview = { sessionId, workspaceId: workspace.id, position: draft.mergePosition, text }
+      // Keep the spot visible across the brief gap before projection arrives.
+      // This has no editor, cannot send again, and does not outlive the gap.
+      window.setTimeout(() => {
+        if (acceptedMergePreview !== preview) return
+        acceptedMergePreview = null
+        syncCanvasDraft()
+      }, 4000)
       invalidateCanvasGraph()
     }
   } catch (error) {
@@ -1085,12 +1110,23 @@ function connectorCardWidth() {
   return typeof window !== 'undefined' && window.matchMedia?.('(max-width: 560px)').matches ? 280 : CARD_WIDTH
 }
 
-function connectorPath(fromPosition, toPosition) {
+function connectorPath(fromPosition, toPosition, mergePort) {
   const fromX = fromPosition.x + connectorCardWidth()
   const fromY = fromPosition.y + CARD_HEIGHT / 2
   const toX = toPosition.x
-  const toY = toPosition.y + CARD_HEIGHT / 2
-  const bend = Math.min(110, Math.max(36, Math.abs(toX - fromX) * .2))
+  const toY = toPosition.y + CARD_HEIGHT / 2 + (mergePort ?? 0)
+  if (mergePort !== undefined && toX - fromX >= 36 && toPosition.y >= fromPosition.y + CARD_HEIGHT + CARD_GAP_Y / 2) {
+    // Leave below the source and cross in its row gap. A curve straight from
+    // its right edge would pass behind later turns on the same source row.
+    const startX = fromX - 24
+    const startY = fromPosition.y + CARD_HEIGHT
+    const gapY = startY + CARD_GAP_Y / 2 - (mergePort > 0 ? 5 : 0)
+    const approachX = toX - 23
+    return `M ${startX} ${startY} C ${startX} ${gapY}, ${fromX} ${gapY}, ${fromX + 12} ${gapY} L ${approachX} ${gapY} C ${approachX + 15} ${gapY}, ${approachX} ${toY}, ${toX} ${toY}`
+  }
+  const bend = mergePort !== undefined && toX >= fromX
+    ? Math.min(110, (toX - fromX) * .4)
+    : Math.min(110, Math.max(36, Math.abs(toX - fromX) * .2))
   return `M ${fromX} ${fromY} C ${fromX + bend} ${fromY}, ${toX - bend} ${toY}, ${toX} ${toY}`
 }
 
@@ -1136,12 +1172,13 @@ function refreshCardConnectors(cardId) {
     const fromId = path.getAttribute('data-from')
     const toId = path.getAttribute('data-to')
     if (fromId === null || toId === null) continue
+    const port = path.getAttribute('data-merge-port')
     const fromCard = byId.get(fromId)
-    const toCard = byId.get(toId)
-    if (fromCard === undefined || toCard === undefined) continue
+    const toPosition = toId === 'draft' && port !== null ? state.draft?.mergePosition : byId.get(toId)?.position
+    if (fromCard === undefined || toPosition === undefined) continue
     // Data-driven endpoints: the counterpart card may be unmounted (outside
     // the viewport) but its position is still authoritative.
-    path.setAttribute('d', connectorPath(fromCard.position, toCard.position))
+    path.setAttribute('d', connectorPath(fromCard.position, toPosition, port === null ? undefined : Number(port)))
   }
 }
 
@@ -1178,7 +1215,31 @@ function fitConversationLane(occupied, xs, top) {
   }
 }
 
-function layoutConversationGraph(cards, threads, branchDraft) {
+function mergePresentation(thread) {
+  if (typeof thread?.dshSessionId !== 'string') return null
+  const sources = thread.mergeSources
+  const exactPair = Array.isArray(sources) && sources.length === 2
+    && sources.every(source => typeof source?.sessionId === 'string' && source.sessionId !== '' && source.sessionId !== thread.dshSessionId
+      && Number.isSafeInteger(source.atSeq) && source.atSeq >= 0)
+    && (sources[0].sessionId !== sources[1].sessionId || sources[0].atSeq !== sources[1].atSeq)
+  const local = typeof mergeLinks === 'undefined' ? undefined : mergeLinks.get(thread.dshSessionId)
+  if (!exactPair && !local) return null
+  return { sources: exactPair ? sources : undefined, anchors: local?.anchors,
+    position: local?.position, detached: local?.detached === true || local?.anchors?.length === 0 }
+}
+
+function mergeLaneOrigin(parents, fallback) {
+  const positions = parents.map(card => card.position)
+    .filter(({ x, y }) => Math.abs(x) < Number.MAX_SAFE_INTEGER / 2 && Math.abs(y) < Number.MAX_SAFE_INTEGER / 2)
+  if (positions.length === 0) return fallback
+  const sameRow = positions.length === 2 && Math.abs(positions[0].y - positions[1].y) < CARD_GAP_Y
+  // For two turns on one row, keep the merge off the normal follow-up path.
+  const y = sameRow ? Math.max(positions[0].y, positions[1].y) + CARD_HEIGHT + CARD_GAP_Y
+    : positions.reduce((sum, position) => sum + position.y, 0) / positions.length
+  return { x: Math.max(...positions.map(position => position.x)) + 365, y }
+}
+
+function layoutConversationGraph(cards, threads, draft) {
   const occupied = new SynapseCache.RegionIndex(1024, CARD_WIDTH, CARD_HEIGHT)
   const byId = new Map(cards.map(card => [card.id, card]))
   const groups = new Map(threads.map(thread => [thread.id, { thread, turns: [], children: [] }]))
@@ -1186,13 +1247,13 @@ function layoutConversationGraph(cards, threads, branchDraft) {
     groups.get(card.dshThreadId).turns.push(card)
     if (card.positionLocked) occupied.set(card)
   }
-  if (branchDraft) {
-    branchDraft.branchPreview = null
-    const turns = groups.get(branchDraft.parentId)?.turns ?? []
-    const anchor = branchDraft.anchorId === undefined
-      ? (Number.isSafeInteger(branchDraft.atSeq) ? turns.findLast(card => card.sourceSeq <= branchDraft.atSeq) : turns.at(-1))
-      : byId.get(branchDraft.anchorId)
-    if (anchor && anchor.dshThreadId === branchDraft.parentId) {
+  if (draft?.kind === 'branch') {
+    draft.branchPreview = null
+    const turns = groups.get(draft.parentId)?.turns ?? []
+    const anchor = draft.anchorId === undefined
+      ? (Number.isSafeInteger(draft.atSeq) ? turns.findLast(card => card.sourceSeq <= draft.atSeq) : turns.at(-1))
+      : byId.get(draft.anchorId)
+    if (anchor && anchor.dshThreadId === draft.parentId) {
       // Reserve the draft as the last sibling, exactly as a newly persisted
       // fork will be placed. Do not add it to the actual conversation graph.
       const thread = { id: Symbol('draft branch') }
@@ -1200,37 +1261,70 @@ function layoutConversationGraph(cards, threads, branchDraft) {
       groups.set(thread.id, { thread, turns: [card], children: [], preview: true })
     }
   }
-  // Layout order follows the actual fork anchor, not a stale thread-level
-  // parent. A branch through an empty session can retain its ancestor lane.
-  const roots = []
+  // Index only the exact persisted answer seqs this graph needs. An answer
+  // appended later to a source turn must not change that turn's provenance.
   const lanes = [...groups.values()].filter(group => group.turns.length > 0)
+  const merges = []
+  const sourceCards = new Map()
+  for (const lane of lanes) {
+    lane.merge = mergePresentation(lane.thread)
+    if (!lane.merge) continue
+    merges.push(lane)
+    for (const { sessionId, atSeq } of lane.merge.sources ?? []) {
+      if (!sourceCards.has(sessionId)) sourceCards.set(sessionId, new Map())
+      sourceCards.get(sessionId).set(atSeq, undefined)
+    }
+  }
+  if (sourceCards.size > 0) for (const card of cards) {
+    const wanted = sourceCards.get(card.dshSessionId)
+    if (!wanted) continue
+    for (const message of card.turnMessages ?? []) {
+      if (message.kind === 'assistant' && !message.pending && wanted.has(message.sourceSeq)) wanted.set(message.sourceSeq, card)
+    }
+  }
+
+  // Ordinary fork layout stays in saved workspace order. A merge is its own
+  // family, not the child of either source, and doesn't reserve ordinary rows.
+  const roots = []
   for (const lane of lanes) {
     const head = lane.turns[0]
+    if (lane.merge) {
+      const { sources, anchors, detached } = lane.merge
+      const parents = sources ? sources.map(({ sessionId, atSeq }) => sourceCards.get(sessionId)?.get(atSeq))
+        : anchors?.map(id => byId.get(id)) ?? []
+      lane.mergeParents = [...new Set(parents.filter(card => card && card.dshThreadId !== lane.thread.id))]
+      head.merge = { sourceIds: lane.mergeParents.map(card => card.id), detached }
+      continue
+    }
     lane.anchor = byId.get(head.parentId ?? head.hideParentId)
     const parent = groups.get(lane.anchor?.dshThreadId)
     if (parent && parent !== lane) parent.children.push(lane)
     else roots.push(lane)
   }
+  for (const merge of merges) {
+    const stack = [merge]
+    while (stack.length > 0) {
+      const lane = stack.pop()
+      lane.mergeFamily = merge
+      for (const child of lane.children) stack.push(child)
+    }
+  }
+
   const placed = new Set()
   const pitch = CARD_HEIGHT + CARD_GAP_Y
   let nextRootTop = 82
-  // Depth-first, in saved workspace order: a nested family reserves its
-  // rows before the next sibling. Preserve the unchanged prefix when a
-  // branch grows. Separate trees may reuse a row if their cards don't meet.
-  for (const root of [...roots, ...lanes]) {
-    if (placed.has(root)) continue
+  const placeFamily = (root, origin) => {
     let nextFamilyTop = nextRootTop
     const stack = [root]
     while (stack.length > 0) {
       const lane = stack.pop()
-      if (placed.has(lane)) continue // Bad imported lineage may contain cycles.
+      if (placed.has(lane)) continue // Bad imported fork lineage may contain cycles.
       const anchor = lane === root ? undefined : lane.anchor
-      const linked = anchor === undefined && typeof mergeLinks !== 'undefined' ? mergeLinks.get(lane.thread.dshSessionId)?.position : undefined
       const locatedAnchor = anchor?.positionLocked && Math.abs(anchor.position.x) < Number.MAX_SAFE_INTEGER / 2 ? anchor.position : anchor?.naturalPosition
-      const x = Math.round(locatedAnchor ? locatedAnchor.x + 365 : linked?.x ?? 86)
+      const x = Math.round(locatedAnchor ? locatedAnchor.x + 365 : origin?.x ?? 86)
       const anchorFloor = anchor?.positionLocked && Math.abs(anchor.position.y) < Number.MAX_SAFE_INTEGER / 2
         ? anchor.position.y + pitch : nextFamilyTop
-      const top = lane === root && linked ? linked.y : Math.max(nextFamilyTop, anchorFloor)
+      const top = lane === root && origin ? origin.y : Math.max(nextFamilyTop, anchorFloor)
       const unlockedXs = lane.turns.flatMap((card, index) => card.positionLocked ? [] : [x + index * 365])
       const y = fitConversationLane(occupied, unlockedXs, top)
       for (const [index, card] of lane.turns.entries()) {
@@ -1240,17 +1334,51 @@ function layoutConversationGraph(cards, threads, branchDraft) {
           occupied.set(card)
         }
       }
-      if (lane.preview) branchDraft.branchPreview = { anchorId: anchor.id, position: lane.turns[0].position }
+      if (lane.preview) draft.branchPreview = { anchorId: anchor.id, position: lane.turns[0].position }
       nextFamilyTop = y + pitch
-      if (lane === root && !linked && unlockedXs.length > 0) nextRootTop = nextFamilyTop
+      if (lane === root && !root.merge && unlockedXs.length > 0) nextRootTop = nextFamilyTop
       placed.add(lane)
       for (let index = lane.children.length - 1; index >= 0; index--) stack.push(lane.children[index])
+    }
+  }
+  for (const root of [...roots, ...lanes]) if (!root.mergeFamily && !placed.has(root)) placeFamily(root)
+
+  // Stable creation order, with each dependency settled first even when an
+  // import orders a chain/diamond backwards. Use an iterative DFS for depth.
+  merges.sort((a, b) => (a.thread.createdAt ?? '').localeCompare(b.thread.createdAt ?? ''))
+  const visiting = new Set()
+  for (const root of merges) {
+    const stack = [{ lane: root, ready: false }]
+    while (stack.length > 0) {
+      const { lane, ready } = stack.pop()
+      if (placed.has(lane)) continue
+      if (ready) {
+        visiting.delete(lane)
+        const parents = lane.mergeParents.filter(card => card.positionLocked || placed.has(groups.get(card.dshThreadId)))
+        const origin = mergeLaneOrigin(parents, lane.merge.position) ?? { x: 86, y: nextRootTop }
+        placeFamily(lane, origin)
+      } else if (!visiting.has(lane)) {
+        visiting.add(lane)
+        stack.push({ lane, ready: true })
+        for (let index = lane.mergeParents.length - 1; index >= 0; index--) {
+          const dependency = groups.get(lane.mergeParents[index].dshThreadId)?.mergeFamily
+          if (dependency && !placed.has(dependency) && !visiting.has(dependency)) stack.push({ lane: dependency, ready: false })
+        }
+      }
+    }
+  }
+  if (draft?.kind === 'merge' && !draft.sending) {
+    const parents = draft.anchors.map(id => byId.get(id)).filter(Boolean)
+    if (parents.length === 2) {
+      const origin = mergeLaneOrigin(parents, draft.mergePosition) ?? { x: 86, y: nextRootTop }
+      const x = Math.round(origin.x)
+      draft.mergePosition = { x, y: fitConversationLane(occupied, [x], origin.y) }
     }
   }
   return cards
 }
 
-function conversationCards(threads, branchDraft = null) {
+function conversationCards(threads, draft = null) {
   const cards = []
   const cardsByThread = new Map()
   const threadIndex = new Map(threads.map(thread => [thread.id, thread]))
@@ -1379,7 +1507,7 @@ function conversationCards(threads, branchDraft = null) {
       }
     }
   }
-  return layoutConversationGraph(cards, threads, branchDraft)
+  return layoutConversationGraph(cards, threads, draft)
 }
 
 function conversationThreadScope(threads, rootId) {
@@ -1546,7 +1674,8 @@ function canvasConnectors(cards) {
     return `<path class="${active.trim()}" data-from="${escapeHtml(parent.id)}" data-to="${escapeHtml(card.id)}" d="${connectorPath(parent.position, card.position)}"></path>`
   })
   const placement = draftPlacement(cards)
-  if (placement !== null) {
+  if (placement?.parents) links.push(mergeConnectorMarkup(placement.parents, 'draft', placement.position, { highlighted: true, draft: true }))
+  else if (placement?.parent) {
     links.push(`<path class="draft-connector" data-from="${escapeHtml(placement.parent.id)}" data-to="draft" d="${connectorPath(placement.parent.position, placement.position)}"></path>`)
   }
   return links.join('')
@@ -1559,7 +1688,8 @@ function conversationCard(card, graph, overview = false) {
   const running = !awaitingAnswer && card.canContinue === true && state.runningSessions?.has(card.dshSessionId) === true
   const activityBadge = awaitingAnswer ? `<button type="button" class="answer-wait-badge card-activity-badge" data-action="open-dsh" data-thread="${escapeHtml(card.dshThreadId)}" title="在 DSH 中作答" aria-label="等待你回答，在 DSH 中作答"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M4 3h8a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 12 11H7l-3.5 2V11H4a1.5 1.5 0 0 1-1.5-1.5v-5A1.5 1.5 0 0 1 4 3Z"/><path d="M5.5 7h5"/></svg>等待你回答</button>`
     : running ? '<span class="card-running-badge card-activity-badge"><svg aria-hidden="true" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/></svg>运行中</span>' : ''
-  const source = card.parentId === null ? 'DSH 会话' : card.turnIndex === 0 ? 'DSH 分支' : '追问'
+  const source = card.merge ? '<span class="card-merge-badge">合并会话</span>'
+    : `<span>${card.parentId === null ? 'DSH 会话' : card.turnIndex === 0 ? 'DSH 分支' : '追问'}</span>`
   const continueButton = card.canContinue === true
     ? `<button class="graph-continue-button" data-action="open-continue" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" aria-label="添加追问" title="添加追问"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></svg></button>`
     : ''
@@ -1574,11 +1704,11 @@ function conversationCard(card, graph, overview = false) {
     : card.answer === null ? (!activityBadge && card.error === null ? '<p class="thread-answer-empty">等待助手回复</p>' : '')
       : `${renderMarkdown(answerText.slice(0, MAP_FACE_TEXT), !card.answer.pending)}${answerText.length > MAP_FACE_TEXT ? '<p class="card-face-notice">点击卡片查看完整回答</p>' : ''}${card.answer.pending && !activityBadge ? '<p class="thread-answer-pending">正在回复</p>' : ''}`
   const question = String(card.question ?? '').slice(0, 800)
-  return `<article class="thread-card ${selected}${overview ? ' card-overview' : ''}${awaitingAnswer ? ' awaiting-answer' : running ? ' running-card' : ''}" data-card-id="${escapeHtml(card.id)}" data-position-key="${escapeHtml(card.positionKey)}" data-thread="${card.dshThreadId}" style="left:${card.position.x}px;top:${card.position.y}px;--thread-color:#3478f6">
+  return `<article class="thread-card ${selected}${overview ? ' card-overview' : ''}${card.merge ? ' merge-card' : ''}${awaitingAnswer ? ' awaiting-answer' : running ? ' running-card' : ''}" data-card-id="${escapeHtml(card.id)}" data-position-key="${escapeHtml(card.positionKey)}" data-thread="${card.dshThreadId}" style="left:${card.position.x}px;top:${card.position.y}px;--thread-color:#3478f6">
     <button class="node-handle" data-drag-card="${card.id}" aria-label="拖动 ${escapeHtml(question)}" title="拖动卡片"></button>
     ${continueButton}${foldButton}${branchButton}
     <div class="thread-card-head" data-card-drag-title><span class="topic-dot"></span><button class="thread-title" data-action="select-card" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" title="单击阅读 · 拖动移动 · 拖到另一张卡，看到「松开以合并」再松手 · 双击查看完整会话：${escapeHtml(question)}">${escapeHtml(question)}</button></div>
-    <div class="thread-meta"><span>${source}</span><span>第 ${card.turnIndex + 1} 轮</span>${activityBadge}${card.error === null ? '' : '<span class="card-error-status">失败</span>'}${card.processCount > 0 ? `<span class="card-process-count">工具 ${card.processCount}</span>` : ''}</div>
+    <div class="thread-meta">${source}<span>第 ${card.turnIndex + 1} 轮</span>${activityBadge}${card.error === null ? '' : '<span class="card-error-status">失败</span>'}${card.processCount > 0 ? `<span class="card-process-count">工具 ${card.processCount}</span>` : ''}</div>
     <div class="thread-answer">${faceAnswer}${card.error === null ? '' : `<p class="thread-answer-error">本轮失败：${escapeHtml(String(card.error.text ?? '').slice(0, 300))}</p>`}</div>
     <footer><button data-action="show-thread" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" title="查看完整会话" aria-label="查看完整会话"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 8.5 8 2.5l6 6V13.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5Z"/><path d="M6.2 14v-3.6a1.8 1.8 0 0 1 3.6 0V14" /></svg>详情</button><button data-action="open-dsh" data-thread="${card.dshThreadId}" data-seq="${Number.isInteger(card.sourceSeq) ? card.sourceSeq : ''}" title="在 DSH 中打开" aria-label="在 DSH 中打开"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5H4.5A1.5 1.5 0 0 0 3 5v6.5A1.5 1.5 0 0 0 4.5 13H11a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M9.5 3.5h3v3M12.4 3.6 7.5 8.5"/></svg>DSH</button><button data-action="archive-thread" data-thread="${card.dshThreadId}" title="归档此会话" aria-label="归档此会话"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5h11M5.5 7v5.5a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1V7"/><path d="M4 5 5 2.8a.7.7 0 0 1 .6-.4h4.8a.7.7 0 0 1 .6.4L12 5M6 9.5h4"/></svg>归档</button></footer>
   </article>`
@@ -2275,10 +2405,8 @@ function draftPlacement(cards) {
     const visible = parents.filter(Boolean)
     if (draft.mergePosition !== undefined) return { parent: visible[0], parents: visible, position: draft.mergePosition }
     if (visible.length !== 2) return null
-    return { parent: visible[0], parents: visible, position: firstAvailableCardPosition({
-      x: Math.max(...visible.map(card => card.position.x)) + 365,
-      y: (visible[0].position.y + visible[1].position.y) / 2,
-    }, cards.map(card => card.position)) }
+    const origin = mergeLaneOrigin(visible, { x: 86, y: 82 })
+    return { parent: visible[0], parents: visible, position: firstAvailableCardPosition(origin, cards.map(card => card.position)) }
   }
   const anchorId = draft.branchPreview?.anchorId ?? draft.anchorId
   const parent = anchorId === undefined
@@ -2302,6 +2430,17 @@ function renderInspectorDraft(draft) {
 
 function draftCard(cards) {
   const draft = state.draft
+  if (draft === null && acceptedMergePreview?.position && acceptedMergePreview.workspaceId === state.workspace?.id
+    && state.focusedThreadId === null && !state.archivedSessionIds?.has(acceptedMergePreview.sessionId)) {
+    const { position, sessionId, text } = acceptedMergePreview
+    if (!canvasGraphCache?.allCards.some(card => card.dshSessionId === sessionId)) {
+      return `<article class="thread-card draft-card merge-card" style="left:${position.x}px;top:${position.y}px">
+        <div class="thread-card-head"><span class="topic-dot"></span><strong>${escapeHtml(text.slice(0, 100))}</strong></div>
+        <div class="thread-meta" role="status">正在同步合并会话…</div>
+      </article>`
+    }
+    acceptedMergePreview = null
+  }
   if (inspectorFollowupDraft() !== null) return ''
   if (draft?.kind === 'new') return `<article class="thread-card draft-card first-session-card" data-card-id="draft" style="left:86px;top:82px;--thread-color:#3478f6">
     <div class="thread-card-head"><span class="topic-dot"></span><strong>新会话</strong></div>
@@ -2312,7 +2451,7 @@ function draftCard(cards) {
   const continuing = draft.kind === 'continue'
   const reopenReader = continuing && typeof draft.anchorId === 'string'
     ? '<button class="draft-reader-open" type="button" data-action="open-draft-reader">展开完整会话</button>' : ''
-  return `<article class="thread-card draft-card" data-card-id="draft" style="left:${placement.position.x}px;top:${placement.position.y}px;--thread-color:#3478f6">
+  return `<article class="thread-card draft-card${draft.kind === 'merge' ? ' merge-card' : ''}" data-card-id="draft" style="left:${placement.position.x}px;top:${placement.position.y}px;--thread-color:#3478f6">
     <div class="thread-card-head"><span class="topic-dot"></span><strong>${continuing ? '新的追问' : draft.kind === 'merge' ? '从两张卡片继续聊' : '新的分支'}</strong></div>
     <form class="draft-branch-form" data-draft>${reopenReader}${draft.kind === 'merge' ? '<p class="draft-merge-source">带入两边截至所选卡片的对话文字</p>' : draftQuickPhrases(draft)}<textarea maxlength="4000" placeholder="${continuing ? '输入追问' : draft.kind === 'merge' ? '输入新聊天的第一条消息' : '输入这个分支的新问题'}" ${draft.sending ? 'disabled' : ''}>${escapeHtml(draft.text)}</textarea>${draftActions(draft)}</form>
   </article>`
@@ -2343,12 +2482,15 @@ function cancelRegionWork() {
 }
 
 function ensureCanvasGraph(threads) {
-  const branchDraft = state.draft?.kind === 'branch' ? state.draft : null
+  const layoutDraft = ['branch', 'merge'].includes(state.draft?.kind) ? state.draft : null
   if (canvasGraphCache?.workspace === state.workspace && canvasGraphCache.revision === canvasGraphRevision
-    && canvasGraphCache.focusedThreadId === state.focusedThreadId && canvasGraphCache.branchDraft === branchDraft) return
+    && canvasGraphCache.focusedThreadId === state.focusedThreadId && canvasGraphCache.layoutDraft === layoutDraft) return
   // Lay out the complete workspace before filtering, so focusing never moves
   // automatically positioned cards or changes the saved drag coordinates.
-  const allCards = conversationCards(threads, branchDraft)
+  const draftTarget = layoutDraft?.kind === 'merge' ? layoutDraft.createdSession?.id : undefined
+  // The send and projection notifications can race. Until this draft closes,
+  // its own editor is the only card occupying its eventual merge lane.
+  const allCards = conversationCards(draftTarget === undefined ? threads : threads.filter(thread => thread.dshSessionId !== draftTarget), layoutDraft)
   // Hide on the full graph so focusing a descendant cannot show it again.
   const hiddenIds = hiddenBranchCardIds(allCards)
   const scopedCards = scopedConversationCards(allCards, threads)
@@ -2359,10 +2501,12 @@ function ensureCanvasGraph(threads) {
   const byMessage = new Map()
   const latestByThread = new Map()
   const threadById = new Map(threads.map(thread => [thread.id, thread]))
-  const firstMergeCards = new Map()
-  for (const card of allCards) latestByThread.set(card.dshThreadId, card)
+  const mergeHeads = new Map()
+  for (const card of allCards) {
+    latestByThread.set(card.dshThreadId, card)
+    if (card.merge) mergeHeads.set(card.dshThreadId, card.id)
+  }
   for (const card of graph.cards) {
-    if (card.turnIndex === 0 && typeof mergeLinks !== 'undefined' && validMergeAnchors(mergeLinks.get(threadById.get(card.dshThreadId)?.dshSessionId)?.anchors)) firstMergeCards.set(card.dshThreadId, card)
     index.set(card)
     if (card.parentId !== null) {
       if (!children.has(card.parentId)) children.set(card.parentId, [])
@@ -2372,10 +2516,10 @@ function ensureCanvasGraph(threads) {
       if (Number.isInteger(message?.sourceSeq)) byMessage.set(`${card.dshThreadId}:${message.sourceSeq}`, card.id)
     }
   }
-  canvasGraphCache = { workspace: state.workspace, revision: canvasGraphRevision, focusedThreadId: state.focusedThreadId, branchDraft, graph, index, children, byMessage,
+  canvasGraphCache = { workspace: state.workspace, revision: canvasGraphRevision, focusedThreadId: state.focusedThreadId, layoutDraft, graph, index, children, byMessage,
     allCards, hiddenIds, hasHiddenInScope: visibleScope.length < scopedCards.length,
     allById: new Map(allCards.map(card => [card.id, card])), scopeCardIds: new Set(visibleScope.map(card => card.id)), latestByThread,
-    threadById, firstMergeCards }
+    threadById, mergeHeads }
   state.canvasCards = graph.cards
   state.canvasCardsById = new Map(graph.cards.map(card => [card.id, card]))
   state.canvasGraph = graph
@@ -2542,12 +2686,35 @@ function mountRegionBatch(generation) {
   if (regionView.queue.length > 0) regionWorkTimer = window.setTimeout(() => mountRegionBatch(generation), 16)
 }
 
+function mergeConnectorMarkup(parents, targetId, position, { highlighted = false, draft = false, inView } = {}) {
+  // Upper source enters the upper port, even when the user selected it last.
+  const ordered = [...parents].sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x)
+  return ordered.map((parent, index) => {
+    if (inView && !inView(parent)) return ''
+    const port = ordered.length < 2 ? 0 : index === 0 ? -12 : 12
+    return `<path data-morph-key="merge:${escapeHtml(parent.id)}:${escapeHtml(targetId)}" class="merge-connector${highlighted ? ' is-merge-highlighted' : ''}${draft ? ' draft-connector' : ''}" data-from="${escapeHtml(parent.id)}" data-to="${escapeHtml(targetId)}" data-merge-port="${port}" d="${connectorPath(parent.position, position, port)}"></path>`
+  }).join('')
+}
+
+function regionMergeConnectorMarkup(region, byId, selectedId) {
+  const inView = card => region.ids.has(card.id) && cardIntersects(card, region.bounds)
+  const draw = (card, highlighted = false) => {
+    if (!card?.merge || card.merge.detached || (!highlighted && !inView(card))) return ''
+    const parents = card.merge.sourceIds.map(id => byId.get(id)).filter(Boolean)
+    return mergeConnectorMarkup(parents, card.id, card.position, { highlighted, inView: highlighted ? undefined : inView })
+  }
+  // Don't draw long cross-map connectors by default. Selection emphasizes
+  // just this merge's two inputs, even when a source needs a pan to reach it.
+  return region.cards.filter(card => card.id !== selectedId).map(card => draw(card)).join('') + draw(byId.get(selectedId), true)
+}
+
 function refreshRegionConnectors() {
   const svg = document.querySelector('.connectors')
   if (!svg || !regionView) return
   const placement = inspectorFollowupDraft() === null ? draftPlacement(state.canvasCards) : null
   const draftParents = placement?.parents ?? (placement ? [placement.parent] : [])
-  const linksKey = JSON.stringify([canvasGraphCache.revision, state.activeId, typeof connectorCardWidth === 'function' ? connectorCardWidth() : CARD_WIDTH, [...regionView.ids],
+  const linksKey = JSON.stringify([canvasGraphCache.revision, regionView.planKey, state.activeId, state.selectedCardId,
+    typeof connectorCardWidth === 'function' ? connectorCardWidth() : CARD_WIDTH, [...regionView.ids],
     draftParents.map(card => [card.id, card.position.x, card.position.y]), placement?.position])
   if (svg.dataset.regionLinksKey === linksKey) return
   svg.dataset.regionLinksKey = linksKey
@@ -2569,17 +2736,9 @@ function refreshRegionConnectors() {
       if (links.length >= 640) break
     }
   }
-  if (typeof mergeLinks !== 'undefined' && mergeLinks.size > 0) {
-    for (const card of canvasGraphCache.firstMergeCards?.values() ?? []) {
-      const thread = canvasGraphCache.threadById.get(card.dshThreadId)
-      const parents = mergeLinks.get(thread?.dshSessionId)?.anchors.map(id => state.canvasCardsById.get(id)) ?? []
-      for (const parent of parents) {
-        if (!parent || !(regionView.ids.has(parent.id) || regionView.ids.has(card.id))) continue
-        links.push(`<path data-morph-key="merge:${escapeHtml(parent.id)}:${escapeHtml(card.id)}" class="merge-connector" data-from="${escapeHtml(parent.id)}" data-to="${escapeHtml(card.id)}" d="${connectorPath(parent.position, card.position)}"></path>`)
-      }
-    }
-  }
-  for (const parent of draftParents) links.push(`<path class="draft-connector${placement.parents ? ' merge-connector' : ''}" data-from="${escapeHtml(parent.id)}" data-to="draft" d="${connectorPath(parent.position, placement.position)}"></path>`)
+  links.push(regionMergeConnectorMarkup(regionView, state.canvasCardsById, state.selectedCardId))
+  if (placement?.parents) links.push(mergeConnectorMarkup(draftParents, 'draft', placement.position, { highlighted: true, draft: true }))
+  else for (const parent of draftParents) links.push(`<path class="draft-connector" data-from="${escapeHtml(parent.id)}" data-to="draft" d="${connectorPath(parent.position, placement.position)}"></path>`)
   // SVG parsing needs the SVG namespace, which a bare HTML template lacks.
   const template = document.createElement('template')
   template.innerHTML = `<svg>${links.join('')}</svg>`
@@ -2715,7 +2874,8 @@ function renderCanvas() {
   const focusEmpty = cards.length !== 0 || state.draft !== null ? ''
     : canvasGraphCache.hasHiddenInScope ? '<div class="canvas-focus-empty" role="status">当前范围的对话方框已隐藏，DSH 中的记录仍保留。</div>'
     : focusedThread === undefined ? '' : '<div class="canvas-focus-empty">该会话及其分支还没有可显示的对话。</div>'
-  const canvasTopControls = `<div class="canvas-controls canvas-top-controls" data-morph-key="canvas-top-controls">${canvasScopeControls(threads)}${typeof mergePickPrompt === 'function' ? mergePickPrompt() : ''}
+  const locateMergeDraft = state.draft?.kind === 'merge' ? `<div class="canvas-control-group"><button type="button" data-action="locate-merge-draft">定位合并草稿</button><button type="button" data-action="cancel-draft" ${state.draft.sending ? 'disabled' : ''}>取消</button></div>` : ''
+  const canvasTopControls = `<div class="canvas-controls canvas-top-controls" data-morph-key="canvas-top-controls">${canvasScopeControls(threads)}${typeof mergePickPrompt === 'function' ? mergePickPrompt() : ''}${locateMergeDraft}
     <button type="button" class="canvas-more-button" data-morph-key="canvas-more-menu" data-canvas-menu="more" title="更多画布操作" aria-label="更多画布操作" aria-haspopup="menu" aria-controls="synapse-canvas-more-menu" aria-expanded="${activeCanvasMenu?.kind === 'more'}"><svg aria-hidden="true" viewBox="0 0 16 16"><circle cx="3" cy="8" r=".8"/><circle cx="8" cy="8" r=".8"/><circle cx="13" cy="8" r=".8"/></svg></button></div>`
   return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="会话地图，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${focusLabel}${focusEmpty}<div class="drag-merge-status" data-drag-merge-status data-morph-key="drag-merge-status" role="status" aria-live="polite" aria-atomic="true"></div><div class="region-status" hidden><span role="status"></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspectorDivider}${inspector}</section>`
 }
@@ -4558,6 +4718,12 @@ app.addEventListener('click', async event => {
     if (button.dataset.action === 'pick-merge-card') { pickMergeCard(button.dataset.card); return }
     if (button.dataset.action === 'unlink-merge-card') { unlinkMergeCard(button.dataset.card); return }
     if (button.dataset.action === 'cancel-merge-pick') { mergeFirst = null; render(); return }
+    if (button.dataset.action === 'locate-merge-draft' && state.draft?.kind === 'merge') {
+      closeCardInspector({ animate: false })
+      focusActiveCard()
+      if (!state.draft.sending) focusDraftInput()
+      return
+    }
     if (button.dataset.action === 'retry-draft-models') {
       if (state.draft !== null && !state.draft.sending) void loadDraftModels(state.draft, state.draft.modelSessionId ?? null)
       return

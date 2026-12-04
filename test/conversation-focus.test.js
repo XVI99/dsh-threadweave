@@ -101,9 +101,12 @@ function harness(threads = [thread('other'), thread('root'), thread('child', 'ro
     snippet('function visibleThreads(', 'function persistedMessagesFor('),
     snippet('function sessionSignature(', 'function workspaceChoices('),
     snippet('function draftSourceIsHidden(', 'async function sendMessage('),
+    snippet('const MERGE_LINK_KEY', 'function draftSourceIsHidden('),
     snippet('function overlapsCard(', 'function canvasConnectors('),
     snippet('function draftPlacement(', 'function draftCard('),
     snippet('let canvasGraphRevision =', 'function canvasWorldBounds('),
+    snippet('function cardIntersects(', '// Throttle region planning'),
+    snippet('function mergeConnectorMarkup(', 'function refreshRegionConnectors('),
     snippet('function canvasScopeControls(', 'function isProcessMessage('),
     snippet('function performCanvasAction(', 'function openCanvasMenu('),
     snippet('function setCanvasFocus(', 'let selectionFollowup ='),
@@ -466,6 +469,56 @@ test('inspected folded cards can still be hidden, without unfolding siblings on 
   h.context.openBranch(h.state.workspace.threads.find(thread => thread.id === 'child'), 2)
   assert.match(h.state.error, /已从地图隐藏/)
   assert.equal(h.state.draft, null)
+})
+
+test('merge links are subdued to visible endpoints until selected, and never expose hidden or out-of-scope cards', () => {
+  const parent = thread('root')
+  const other = thread('other')
+  const merged = { ...thread('merge'), mergeSources: [{ sessionId: 'session-root', atSeq: 2 }, { sessionId: 'session-other', atSeq: 4 }] }
+  const h = harness([parent, other, merged])
+  const target = 'merge:turn:1'
+  const before = plain(h.state.canvasCardsById.get(target).position)
+  const camera = plain(h.state.canvasCamera)
+  const links = (nearIds, selected = null) => h.context.regionMergeConnectorMarkup({
+    cards: h.state.canvasCards.filter(card => nearIds.includes(card.id)), ids: new Set(nearIds),
+    bounds: { left: -10000, right: 10000, top: -10000, bottom: 10000 },
+  }, h.state.canvasCardsById, selected)
+  const near = [target, 'root:turn:1']
+  assert.equal(links([target]), '')
+  assert.match(links(near), /class="merge-connector"[^>]*data-from="root:turn:1"/)
+  assert.doesNotMatch(links(near), /other:turn:3|is-merge-highlighted/)
+  assert.equal((links(near, target).match(/is-merge-highlighted/g) ?? []).length, 2)
+  assert.match(links(near, target), /data-from="other:turn:3"/)
+  h.context.hideCardBranch('root:turn:1')
+  assert.equal((links(near, target).match(/is-merge-highlighted/g) ?? []).length, 1)
+  assert.doesNotMatch(links(near, target), /root:turn:1/)
+  assert.deepEqual(plain(h.state.canvasCardsById.get(target).position), before)
+  h.context.setCanvasFocus('merge')
+  h.render()
+  assert.equal(links(near, target), '')
+  assert.deepEqual(plain(h.state.canvasCardsById.get(target).position), before)
+  assert.deepEqual(plain(h.state.canvasCamera), camera)
+})
+
+test('keeps a projected merge lane out of the graph until its own submitting draft closes', () => {
+  const base = [thread('root'), thread('other')]
+  const h = harness(base)
+  h.state.draft = { kind: 'merge', sending: false, anchors: ['root:turn:1', 'other:turn:1'] }
+  h.render()
+  const preview = plain(h.state.draft.mergePosition)
+  const camera = plain(h.state.canvasCamera)
+  assert.match(h.html, /定位合并草稿/)
+  h.state.draft.createdSession = { id: 'session-merge' }
+  h.state.draft.sending = true
+  h.state.workspace = { ...h.state.workspace, threads: [...base,
+    { ...thread('merge', null, 1), mergeSources: [{ sessionId: 'session-root', atSeq: 2 }, { sessionId: 'session-other', atSeq: 2 }] }] }
+  h.render()
+  assert.equal(h.state.canvasCardsById.has('merge:turn:1'), false)
+  assert.deepEqual(plain(h.state.draft.mergePosition), preview)
+  h.state.draft = null
+  h.render()
+  assert.deepEqual(plain(h.state.canvasCardsById.get('merge:turn:1').position), preview)
+  assert.deepEqual(plain(h.state.canvasCamera), camera)
 })
 
 test('hiding follows fork lineage across sessions that have no visible turns', async () => {

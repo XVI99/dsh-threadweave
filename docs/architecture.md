@@ -18,6 +18,8 @@ ThreadWeave retains the inherited `/synapse/` paths. Under `/synapse/api`, only 
 
 Browsing, moving, and folding cards do not add model context. New sessions, follow-ups, and branches use DSH session actions. A model explicitly selected in a draft applies to its target session only.
 
-Linking two answered cards is an explicit context action: when the new prompt is sent, the text of both source conversations up to their selected answers is included as reference context for the model in a new session. Image and file payloads, tool calls, and tool results are not copied. This does not replay or edit either source session. Unlinking changes only the current browser’s canvas; it does not remove material already sent to the new session.
+Linking two answered cards is an explicit context action. The injected message in the new DSH session records the two direct source sessions and the exact selected answer in each. A later merge can follow those references and include a provably shared original message once, even when it is reached through an earlier merge. It does not deduplicate by similar text or summarize. Image and file payloads, tool calls, and tool results are not copied; neither source session is edited or replayed.
+
+The canvas projects these two references independently of layout coordinates. Unlinking changes only the current browser’s canvas; it does not erase provenance or retract context already sent.
 
 See the [user guide](en/README.md) for controls and [Development](development.md) for contributor checks.

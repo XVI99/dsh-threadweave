@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply, WorkspaceStore } from '../index.js'
+import { mergeContextMessage } from '../merge-context.js'
 
 const session = (id = 's1', events = []) => ({
   id, header: { cwd: 'C:\\projection' }, inheritedEventCount: 0,
@@ -71,6 +72,30 @@ test('injected and empty messages do not manufacture a new projection', async t 
   await settle()
   assert.deepEqual(await store.list(), [])
   assert.deepEqual(counts, { clones: 0, dirty: 0, saves: 0 })
+})
+
+test('projects committed merge sources without a context card and restores them after restart', async t => {
+  const { store, dataFile, settle } = await fixture(t)
+  const sources = [{ sessionId: 'left', atSeq: 4 }, { sessionId: 'right', atSeq: 7 }]
+  const context = mergeContextMessage('f056054f-332b-4963-889d-14e195d1d48b', '两边的背景文字', 'merged', sources)
+  const splice = { type: 'agent/inbox/spliced', seq: 0, time: 1, data: { target: 'next-step', start: 0, inserted: [context] } }
+  assert.equal(await store.projectEvent(session('merged'), splice), null)
+  const applied = { type: 'user/message', seq: 1, time: 2, surfaceOp: 'append', data: context }
+  assert.equal(await store.projectEvent(session('other'), applied), null)
+  const declaration = await store.projectEvent(session('merged'), applied)
+  assert.deepEqual(declaration.mergeSources, sources)
+  assert.deepEqual(declaration.messages, [])
+  await store.syncSessions([{ id: 'merged', cwd: 'C:\\projection', blank: true }])
+  const turn = await store.projectEvents(session('merged'), [user(2, '继续聊'), assistant(3)])
+  assert.deepEqual(turn.mergeSources, sources)
+  assert.deepEqual(turn.messages.map(message => message.sourceSeq), [2, 3])
+  assert.equal(await store.projectEvent(session('merged'), applied), null)
+  await settle()
+  const reopened = new WorkspaceStore(dataFile)
+  await reopened.ready
+  const restored = await reopened.readThread(turn.id)
+  assert.deepEqual(restored.thread.mergeSources, sources)
+  assert.equal(await reopened.projectSession(session('merged', [splice, applied, user(2, '继续聊'), assistant(3)])), null)
 })
 
 test('duplicate message sequence is rejected before reading its body', async t => {
